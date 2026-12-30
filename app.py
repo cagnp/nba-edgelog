@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from datetime import datetime
@@ -9,11 +10,11 @@ import requests
 import streamlit as st
 
 # -----------------------------------------------------------------------------
-# Page Config & Dark Theme Styling
+# Page Config & Dopamine Neon Dark Theme
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="EdgeLog NBA v3 | Live Props & xStat Tracker",
-    page_icon="🏀",
+    page_title="EdgeLog NBA v0.6 | Global Prop & Parlay Terminal",
+    page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -22,92 +23,121 @@ st.markdown(
     """
     <style>
     .stApp {
-        background-color: #090d14;
-        color: #f0f4f8;
+        background: radial-gradient(circle at top right, #160d2e 0%, #07090e 45%, #05070a 100%);
+        color: #f8fafc;
+    }
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #0d0f1a 0%, #07080f 100%);
+        border-right: 1px solid rgba(139, 92, 246, 0.35);
     }
     .team-card {
-        background: linear-gradient(145deg, #121826, #0d121c);
-        border: 1px solid #223047;
+        background: linear-gradient(145deg, #13162a, #0a0c16);
+        border: 1px solid rgba(139, 92, 246, 0.3);
         border-radius: 14px;
         padding: 16px 12px;
         text-align: center;
         margin-bottom: 6px;
+        box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
     }
     .team-logo {
         width: 56px;
         height: 56px;
         object-fit: contain;
         margin-bottom: 8px;
+        filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.25));
     }
     .team-name {
         font-size: 0.92rem;
-        font-weight: 700;
-        color: #f8fafc;
+        font-weight: 800;
+        color: #ffffff;
         margin: 0;
         line-height: 1.2;
     }
     .team-meta {
         font-size: 0.76rem;
-        color: #94a3b8;
+        color: #38bdf8;
+        font-weight: 600;
         margin-top: 4px;
     }
     .player-card {
-        background: #121826;
-        border: 1px solid #223047;
+        background: linear-gradient(145deg, #121526, #0a0c14);
+        border: 1px solid rgba(56, 189, 248, 0.25);
         border-radius: 12px;
         padding: 12px;
         margin-bottom: 6px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
     }
     .game-card {
-        background: linear-gradient(145deg, #121826, #0d121c);
-        border: 1px solid #223047;
+        background: linear-gradient(135deg, #151229, #0b0e19);
+        border: 1px solid rgba(139, 92, 246, 0.4);
         border-radius: 14px;
         padding: 14px 18px;
         margin-bottom: 10px;
+        box-shadow: 0 0 18px rgba(139, 92, 246, 0.12);
+    }
+    .rec-card {
+        background: linear-gradient(135deg, #111827, #0b0f1c);
+        border: 1px solid rgba(0, 245, 155, 0.45);
+        border-radius: 12px;
+        padding: 12px 16px;
+        margin-bottom: 8px;
+        box-shadow: 0 0 16px rgba(0, 245, 155, 0.12);
     }
     .pill-healthy {
         display: inline-block;
         padding: 2px 8px;
         border-radius: 999px;
-        background: rgba(34, 197, 94, 0.15);
-        color: #22c55e;
+        background: rgba(0, 245, 155, 0.16);
+        color: #00f59b;
+        border: 1px solid rgba(0, 245, 155, 0.45);
         font-size: 0.72rem;
-        font-weight: 700;
+        font-weight: 800;
     }
     .pill-warn {
         display: inline-block;
         padding: 2px 8px;
         border-radius: 999px;
-        background: rgba(245, 158, 11, 0.15);
-        color: #f59e0b;
+        background: rgba(251, 191, 36, 0.16);
+        color: #fbbf24;
+        border: 1px solid rgba(251, 191, 36, 0.5);
         font-size: 0.72rem;
-        font-weight: 700;
+        font-weight: 800;
     }
     .pill-out {
         display: inline-block;
         padding: 2px 8px;
         border-radius: 999px;
-        background: rgba(239, 68, 68, 0.15);
-        color: #ef4444;
+        background: rgba(255, 46, 147, 0.16);
+        color: #ff2e93;
+        border: 1px solid rgba(255, 46, 147, 0.5);
         font-size: 0.72rem;
-        font-weight: 700;
+        font-weight: 800;
+    }
+    .parlay-box {
+        background: linear-gradient(135deg, rgba(139, 92, 246, 0.18), rgba(0, 245, 155, 0.1));
+        border: 1px solid rgba(0, 245, 155, 0.55);
+        border-radius: 12px;
+        padding: 12px;
+        margin: 8px 0;
+        box-shadow: 0 0 18px rgba(0, 245, 155, 0.16);
     }
     .edge-banner {
         border-radius: 12px;
-        padding: 12px 16px;
+        padding: 13px 18px;
         margin: 8px 0 14px 0;
-        font-weight: 700;
+        font-weight: 800;
         display: flex;
         justify-content: space-between;
         align-items: center;
     }
     .edge-over-strong {
-        background: rgba(34, 197, 94, 0.18);
-        border: 1px solid #22c55e;
-        color: #4ade80;
+        background: linear-gradient(90deg, rgba(0, 245, 155, 0.22), rgba(16, 185, 129, 0.08));
+        border: 1px solid #00f59b;
+        color: #00f59b;
+        box-shadow: 0 0 22px rgba(0, 245, 155, 0.22);
     }
     .edge-over-lean {
-        background: rgba(56, 189, 248, 0.14);
+        background: rgba(56, 189, 248, 0.16);
         border: 1px solid #38bdf8;
         color: #7dd3fc;
     }
@@ -117,26 +147,29 @@ st.markdown(
         color: #cbd5e1;
     }
     .edge-under-lean {
-        background: rgba(245, 158, 11, 0.15);
-        border: 1px solid #f59e0b;
-        color: #fcd34d;
+        background: rgba(251, 191, 36, 0.16);
+        border: 1px solid #fbbf24;
+        color: #fde68a;
     }
     .edge-under-strong {
-        background: rgba(239, 68, 68, 0.18);
-        border: 1px solid #ef4444;
-        color: #f87171;
+        background: linear-gradient(90deg, rgba(255, 46, 147, 0.22), rgba(239, 68, 68, 0.08));
+        border: 1px solid #ff2e93;
+        color: #ff69b4;
+        box-shadow: 0 0 22px rgba(255, 46, 147, 0.22);
     }
     div.stButton > button {
         border-radius: 10px;
-        border: 1px solid #283852;
-        background-color: #151f30;
-        color: #f8fafc;
-        font-weight: 600;
+        border: 1px solid rgba(139, 92, 246, 0.55);
+        background: linear-gradient(135deg, #1b1738, #111827);
+        color: #ffffff;
+        font-weight: 700;
+        transition: all 0.15s ease;
     }
     div.stButton > button:hover {
-        border-color: #38bdf8;
-        background-color: #1e2d45;
-        color: #ffffff;
+        border-color: #00f59b;
+        background: linear-gradient(135deg, #00f59b, #06b6d4);
+        color: #05070a;
+        box-shadow: 0 0 14px rgba(0, 245, 155, 0.45);
     }
     </style>
     """,
@@ -146,6 +179,8 @@ st.markdown(
 # -----------------------------------------------------------------------------
 # Endpoints & Constants
 # -----------------------------------------------------------------------------
+APP_VERSION = "v0.6"
+
 ESPN_TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 ESPN_ROSTER_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/roster"
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
@@ -162,6 +197,23 @@ STAT_TO_ODDS_MARKET = {
     "AST": "player_assists",
     "3PM": "player_threes",
     "PRA": "player_points_rebounds_assists",
+}
+
+ALT_STAT_TO_ODDS_MARKET = {
+    "PTS": "player_points_alternate",
+    "REB": "player_rebounds_alternate",
+    "AST": "player_assists_alternate",
+    "3PM": "player_threes_alternate",
+    "PRA": "player_points_rebounds_assists_alternate",
+}
+
+CURRENCIES = {
+    "USD ($)": "$",
+    "EUR (€)": "€",
+    "GBP (£)": "£",
+    "CAD (C$)": "C$",
+    "AUD (A$)": "A$",
+    "TRY (₺)": "₺",
 }
 
 LOCAL_TZ = ZoneInfo("Europe/Istanbul")
@@ -191,7 +243,11 @@ if "watchlist" not in st.session_state:
 if "odds_remaining" not in st.session_state:
     st.session_state.odds_remaining = None
 if "game_props_cache" not in st.session_state:
-    st.session_state.game_props_cache = {}  # {event_id: {player_lower: {stat: {line, over_odds, under_odds, book}}}}
+    st.session_state.game_props_cache = {}
+if "game_alt_props_cache" not in st.session_state:
+    st.session_state.game_alt_props_cache = {}
+if "recommended_edges" not in st.session_state:
+    st.session_state.recommended_edges = []
 
 
 def go_home():
@@ -223,7 +279,7 @@ def get_default_odds_key() -> str:
 
 
 # -----------------------------------------------------------------------------
-# Live Data Fetchers — ESPN (Free, No Key, Cloud-Friendly)
+# Live Data Fetchers — ESPN
 # -----------------------------------------------------------------------------
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_espn_teams() -> list[dict]:
@@ -233,7 +289,6 @@ def fetch_espn_teams() -> list[dict]:
         data = r.json()
     except Exception:
         return []
-
     teams = []
     for t_wrap in data.get("sports", [{}])[0].get("leagues", [{}])[0].get("teams", []):
         t = t_wrap.get("team", {})
@@ -259,7 +314,6 @@ def fetch_espn_scoreboard() -> list[dict]:
         data = r.json()
     except Exception:
         return []
-
     games = []
     for event in data.get("events", []):
         comp = event.get("competitions", [{}])[0]
@@ -268,14 +322,12 @@ def fetch_espn_scoreboard() -> list[dict]:
             continue
         home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
         away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
-
         raw_date = event.get("date", "")
         try:
             dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-            tip_str = dt_utc.astimezone(LOCAL_TZ).strftime("%b %d, %H:%M TRT")
+            tip_str = dt_utc.astimezone(LOCAL_TZ).strftime("%b %d, %H:%M")
         except Exception:
             tip_str = raw_date
-
         status = event.get("status", {}).get("type", {}).get("shortDetail", "Scheduled")
         games.append(
             {
@@ -287,7 +339,7 @@ def fetch_espn_scoreboard() -> list[dict]:
                 "home_name": home["team"].get("displayName", ""),
                 "home_short": home["team"].get("shortDisplayName", ""),
                 "home_score": home.get("score", "0"),
-                "time_trt": tip_str,
+                "time_str": tip_str,
                 "status": status,
             }
         )
@@ -302,7 +354,6 @@ def fetch_espn_injuries() -> dict[str, dict]:
         data = r.json()
     except Exception:
         return {}
-
     inj_map = {}
     for team_entry in data.get("injuries", []):
         team_name = team_entry.get("displayName", "Unknown")
@@ -335,7 +386,6 @@ def fetch_espn_news() -> list[dict]:
         articles = r.json().get("articles", [])
     except Exception:
         return []
-
     parsed = []
     for art in articles:
         headline = art.get("headline", "")
@@ -360,7 +410,6 @@ def fetch_team_roster(team_id: str) -> list[dict]:
         data = r.json()
     except Exception:
         return []
-
     roster = []
     for ath in data.get("athletes", []):
         roster.append(
@@ -383,13 +432,11 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
         data = r.json()
     except Exception:
         return pd.DataFrame()
-
     labels = data.get("labels", [])
     events_meta = data.get("events", {}) or {}
     season_types = data.get("seasonTypes", [])
     if not labels or not season_types:
         return pd.DataFrame()
-
     reg_events = []
     for stype in season_types:
         st_name = (stype.get("displayName") or "").lower()
@@ -399,7 +446,6 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
                     reg_events.append(ev)
         if "regular" in st_name and reg_events:
             break
-
     rows = []
     for ev in reg_events:
         eid = str(ev.get("eventId", ""))
@@ -413,14 +459,12 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
         at_vs = meta.get("atVs", "vs")
         game_res = meta.get("gameResult", "")
         score = meta.get("score", "")
-
         try:
             dt = pd.to_datetime(raw_date)
             date_str = dt.strftime("%b %d")
         except Exception:
             dt = pd.NaT
             date_str = raw_date[:10]
-
         row["GAME_DATE_DT"] = dt
         row["Date"] = date_str
         row["Matchup"] = f"{at_vs} {opp_abbr}"
@@ -428,10 +472,8 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
         row["WL"] = game_res
         row["Score"] = score
         rows.append(row)
-
     if not rows:
         return pd.DataFrame()
-
     df = pd.DataFrame(rows)
 
     def parse_made_att(series, idx=0):
@@ -442,26 +484,22 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
         else:
             df[col] = 0
-
     df["FGA"] = parse_made_att(df["FG"], 1) if "FG" in df.columns else 0
     df["3PM"] = parse_made_att(df["3PT"], 0) if "3PT" in df.columns else 0
     df["3PA"] = parse_made_att(df["3PT"], 1) if "3PT" in df.columns else 0
     df["FTA"] = parse_made_att(df["FT"], 1) if "FT" in df.columns else 0
-
     df["PRA"] = df["PTS"] + df["REB"] + df["AST"]
     df["PR"] = df["PTS"] + df["REB"]
     df["PA"] = df["PTS"] + df["AST"]
     df["RA"] = df["REB"] + df["AST"]
-
     return df.sort_values("GAME_DATE_DT", ascending=False).reset_index(drop=True)
 
 
 # -----------------------------------------------------------------------------
-# Live Data Fetchers — The Odds API v4 (Batch by Event, Cached)
+# Live Data Fetchers — The Odds API v4 (Cached + Optional Alt Lines)
 # -----------------------------------------------------------------------------
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_odds_events(api_key: str) -> list[dict]:
-    """Fetches upcoming NBA event IDs from The Odds API (free endpoint)."""
     if not api_key:
         return []
     try:
@@ -474,11 +512,15 @@ def fetch_odds_events(api_key: str) -> list[dict]:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_event_props_batch(api_key: str, event_id: str, markets_tuple: tuple[str, ...], region: str = "us") -> tuple[dict, str | None]:
-    """Batch-fetches ALL players' prop lines for one NBA game in a single API call."""
+def fetch_event_props_batch(
+    api_key: str,
+    event_id: str,
+    markets_tuple: tuple[str, ...],
+    region: str = "us",
+) -> tuple[dict, dict, str | None]:
+    """Returns (standard_props, alt_props, remaining_credits)."""
     if not api_key or not event_id or not markets_tuple:
-        return {}, None
-
+        return {}, {}, None
     params = {
         "apiKey": api_key,
         "regions": region,
@@ -489,18 +531,22 @@ def fetch_event_props_batch(api_key: str, event_id: str, markets_tuple: tuple[st
         r = requests.get(ODDS_EVENT_PROPS_URL.format(event_id=event_id), params=params, timeout=15)
         remaining = r.headers.get("x-requests-remaining")
         if r.status_code != 200:
-            return {}, remaining
+            return {}, {}, remaining
         data = r.json()
     except Exception:
-        return {}, None
+        return {}, {}, None
 
-    market_to_stat = {v: k for k, v in STAT_TO_ODDS_MARKET.items()}
-    parsed: dict[str, dict] = {}
+    std_map = {v: k for k, v in STAT_TO_ODDS_MARKET.items()}
+    alt_map = {v: k for k, v in ALT_STAT_TO_ODDS_MARKET.items()}
+    parsed_std: dict[str, dict] = {}
+    parsed_alt: dict[str, dict] = {}
 
     for book in data.get("bookmakers", []):
         book_title = book.get("title", "Book")
         for mkt in book.get("markets", []):
-            stat_key = market_to_stat.get(mkt.get("key", ""))
+            mkey = mkt.get("key", "")
+            is_alt = mkey in alt_map
+            stat_key = alt_map.get(mkey) if is_alt else std_map.get(mkey)
             if not stat_key:
                 continue
             for out in mkt.get("outcomes", []):
@@ -512,20 +558,37 @@ def fetch_event_props_batch(api_key: str, event_id: str, markets_tuple: tuple[st
                 price = out.get("price")
                 if point is None or price is None:
                     continue
+                if not is_alt:
+                    p_entry = parsed_std.setdefault(player_name, {})
+                    s_entry = p_entry.setdefault(
+                        stat_key,
+                        {"line": float(point), "over_odds": None, "under_odds": None, "book": book_title},
+                    )
+                    if s_entry["book"] == book_title:
+                        if side == "over":
+                            s_entry["over_odds"] = float(price)
+                        elif side == "under":
+                            s_entry["under_odds"] = float(price)
+                else:
+                    p_entry = parsed_alt.setdefault(player_name, {})
+                    alt_list = p_entry.setdefault(stat_key, [])
+                    alt_list.append(
+                        {"side": side.capitalize(), "line": float(point), "odds": float(price), "book": book_title}
+                    )
 
-                p_entry = parsed.setdefault(player_name, {})
-                s_entry = p_entry.setdefault(
-                    stat_key,
-                    {"line": float(point), "over_odds": None, "under_odds": None, "book": book_title},
-                )
-                # Keep the first bookmaker returned for consistency
-                if s_entry["book"] == book_title:
-                    if side == "over":
-                        s_entry["over_odds"] = float(price)
-                    elif side == "under":
-                        s_entry["under_odds"] = float(price)
+    # Deduplicate and sort alt lines cleanly
+    for p_name, stat_dict in parsed_alt.items():
+        for s_key, items in stat_dict.items():
+            seen = set()
+            deduped = []
+            for it in sorted(items, key=lambda x: (x["side"], x["line"])):
+                k = (it["side"], it["line"])
+                if k not in seen:
+                    seen.add(k)
+                    deduped.append(it)
+            stat_dict[s_key] = deduped
 
-    return parsed, remaining
+    return parsed_std, parsed_alt, remaining
 
 
 def find_event_id_for_team(team_name: str, odds_events: list[dict]) -> str | None:
@@ -553,10 +616,6 @@ def status_pill_html(player_name: str, inj_map: dict) -> str:
 
 
 def compute_xstat(raw_df: pd.DataFrame, stat_col: str, exp_min: float) -> tuple[float, float]:
-    """
-    Weighted PPM model:
-      45% L5 per-minute rate + 35% L10 per-minute rate + 20% Season per-minute rate.
-    """
     def safe_ppm(sub_df: pd.DataFrame) -> float:
         mins = float(sub_df["MIN"].sum())
         if mins <= 0:
@@ -566,7 +625,6 @@ def compute_xstat(raw_df: pd.DataFrame, stat_col: str, exp_min: float) -> tuple[
     ppm_season = safe_ppm(raw_df)
     ppm_l10 = safe_ppm(raw_df.head(10)) if len(raw_df) >= 3 else ppm_season
     ppm_l5 = safe_ppm(raw_df.head(5)) if len(raw_df) >= 2 else ppm_l10
-
     weighted_ppm = (0.45 * ppm_l5) + (0.35 * ppm_l10) + (0.20 * ppm_season)
     return weighted_ppm * exp_min, weighted_ppm
 
@@ -574,7 +632,6 @@ def compute_xstat(raw_df: pd.DataFrame, stat_col: str, exp_min: float) -> tuple[
 def grade_edge(edge_val: float, stat_label: str) -> tuple[str, str]:
     strong_thresh = 1.5 if stat_label in ("PTS", "PRA", "PR", "PA", "RA") else 0.75
     lean_thresh = 0.5 if stat_label in ("PTS", "PRA", "PR", "PA", "RA") else 0.3
-
     if edge_val >= strong_thresh:
         return "STRONG OVER EDGE", "edge-over-strong"
     if edge_val >= lean_thresh:
@@ -584,6 +641,15 @@ def grade_edge(edge_val: float, stat_label: str) -> tuple[str, str]:
     if edge_val <= -lean_thresh:
         return "LEAN UNDER", "edge-under-lean"
     return "FAIR / NO EDGE", "edge-neutral"
+
+
+def kelly_fraction(win_prob: float, dec_odds: float, fraction: float = 0.25) -> float:
+    b = dec_odds - 1.0
+    if b <= 0:
+        return 0.0
+    q = 1.0 - win_prob
+    f = (b * win_prob - q) / b
+    return max(0.0, f * fraction)
 
 
 # -----------------------------------------------------------------------------
@@ -597,34 +663,46 @@ news_feed = fetch_espn_news()
 
 playing_today = {}
 for g in scoreboard:
-    playing_today[g["away_abbr"]] = f"@ {g['home_abbr']} • {g['time_trt']}"
-    playing_today[g["home_abbr"]] = f"vs {g['away_abbr']} • {g['time_trt']}"
+    playing_today[g["away_abbr"]] = f"@ {g['home_abbr']} • {g['time_str']}"
+    playing_today[g["home_abbr"]] = f"vs {g['away_abbr']} • {g['time_str']}"
 
 # -----------------------------------------------------------------------------
-# Sidebar: API Key + Batch Odds Controls + Watchlist
+# Sidebar: Global Currency + Bankroll + Parlay Builder + API Controls
 # -----------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("## 🏀 EdgeLog NBA v3")
-    st.caption("ESPN live stats + optional Odds API batch props")
+    st.markdown(f"## 🔥 EdgeLog NBA `{APP_VERSION}`")
+    st.caption("Global Prop, Alt-Line & Parlay Terminal")
 
-    if st.button("🔄 Refresh Live Data", use_container_width=True):
-        st.cache_data.clear()
-        st.session_state.game_props_cache = {}
+    currency_label = st.selectbox("Currency", list(CURRENCIES.keys()), index=0)
+    curr_sym = CURRENCIES[currency_label]
+    curr_code = currency_label.split()[0]
+
+    if st.button("🔄 Refresh ESPN Only (Saves Credits)", use_container_width=True):
+        fetch_espn_teams.clear()
+        fetch_espn_scoreboard.clear()
+        fetch_espn_injuries.clear()
+        fetch_espn_news.clear()
+        fetch_team_roster.clear()
+        fetch_player_gamelog_espn.clear()
         st.rerun()
 
-    with st.expander("🔑 Live Sportsbook Props (The Odds API)", expanded=False):
+    with st.expander("🔑 Live Sportsbook Props (Odds API)", expanded=False):
         odds_key = st.text_input(
             "API Key",
             value=get_default_odds_key(),
             type="password",
-            help="Free starter plan: 500 credits/month at the-odds-api.com. Can also be saved as ODDS_API_KEY in Streamlit Secrets.",
+            help="Free starter plan: 500 credits/month at the-odds-api.com.",
         )
         odds_region = st.selectbox("Region", ["us", "eu", "uk", "au"], index=0)
         selected_markets = st.multiselect(
             "Markets to batch-fetch",
             options=["PTS", "REB", "AST", "3PM", "PRA"],
             default=["PTS", "REB", "AST", "PRA"],
-            help="1 credit per market per region per game fetched.",
+        )
+        include_alt = st.checkbox(
+            "Include Alt Lines (2x credits)",
+            value=False,
+            help="Adds _alternate markets so you can pick alt lines & odds from a dropdown on each player page.",
         )
         if st.session_state.odds_remaining is not None:
             st.caption(f"Credits remaining: **{st.session_state.odds_remaining}**")
@@ -632,31 +710,71 @@ with st.sidebar:
     odds_events = fetch_odds_events(odds_key) if odds_key else []
 
     st.divider()
-    st.markdown(f"### 📋 Watchlist / Slip ({len(st.session_state.watchlist)})")
+    st.markdown(f"### 🎰 Parlay / Slip Builder ({len(st.session_state.watchlist)})")
 
     if not st.session_state.watchlist:
-        st.caption("Add picks from any player page to track +EV and copy a summary.")
+        st.caption("Add picks from any player page or **🔥 Recommended Bets** to calculate parlay odds, hit %, EV & Quarter-Kelly stake.")
     else:
+        c_st, c_bk = st.columns(2)
+        with c_st:
+            stake = st.number_input(f"Stake ({curr_sym})", min_value=1.0, value=25.0, step=5.0)
+        with c_bk:
+            bankroll = st.number_input(f"Bankroll ({curr_sym})", min_value=1.0, value=500.0, step=50.0)
+
+        combined_odds = math.prod(item["odds"] for item in st.session_state.watchlist)
+        combined_hit_prob = math.prod((item["hit_rate"] / 100.0) for item in st.session_state.watchlist)
+        implied_prob = (1.0 / combined_odds) * 100 if combined_odds > 0 else 0.0
+        parlay_ev = (combined_hit_prob * combined_odds - 1.0) * 100
+        payout = stake * combined_odds
+        profit = payout - stake
+        q_kelly_amt = bankroll * kelly_fraction(combined_hit_prob, combined_odds, fraction=0.25)
+
+        # Correlation / Same-Team Check
+        team_counts = {}
+        for it in st.session_state.watchlist:
+            tm = it.get("team", "")
+            if tm:
+                team_counts[tm] = team_counts.get(tm, 0) + 1
+        sgp_teams = [k for k, v in team_counts.items() if v > 1]
+
+        ev_color = "#00f59b" if parlay_ev >= 0 else "#ff2e93"
+        st.markdown(
+            f'<div class="parlay-box">'
+            f'<div style="font-size:0.76rem;color:#94a3b8;font-weight:700;">{len(st.session_state.watchlist)}-LEG PARLAY</div>'
+            f'<div style="font-size:1.55rem;font-weight:900;color:#ffffff;">{combined_odds:.2f}x</div>'
+            f'<div style="font-size:0.83rem;color:#e2e8f0;margin-top:4px;">Est. Hit: <b>{combined_hit_prob*100:.1f}%</b> &nbsp;|&nbsp; Imp: <b>{implied_prob:.1f}%</b></div>'
+            f'<div style="font-size:0.88rem;font-weight:800;color:{ev_color};margin-top:2px;">EV: {parlay_ev:+.1f}%</div>'
+            f'<div style="font-size:0.84rem;color:#fbbf24;margin-top:4px;font-weight:700;">Payout: {curr_sym}{payout:,.2f} (+{curr_sym}{profit:,.2f})</div>'
+            f'<div style="font-size:0.78rem;color:#38bdf8;margin-top:3px;">¼-Kelly Stake: <b>{curr_sym}{q_kelly_amt:,.2f}</b></div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        if sgp_teams:
+            st.warning(f"⚠️ Same-team legs detected ({', '.join(sgp_teams)}) — check your book's SGP/multi rules.")
+
         lines_out = []
         for idx, item in enumerate(st.session_state.watchlist):
-            imp_prob = (1.0 / item["odds"]) * 100 if item["odds"] > 0 else 0.0
             ev_pct = ((item["hit_rate"] / 100.0) * item["odds"] - 1.0) * 100
-            ev_tag = f"{ev_pct:+.1f}% EV"
             st.markdown(
                 f"**{item['player']}** — {item['side']} {item['line']} {item['stat']} @ **{item['odds']:.2f}**  \n"
-                f"<span style='font-size:0.8rem;color:#94a3b8;'>xStat: {item['xstat']:.1f} | L{item['window']}: {item['hit_rate']:.0f}% | Imp: {imp_prob:.1f}% | <b>{ev_tag}</b></span>",
+                f"<span style='font-size:0.78rem;color:#94a3b8;'>xStat: {item['xstat']:.1f} | L{item['window']}: {item['hit_rate']:.0f}% | {ev_pct:+.1f}% EV</span>",
                 unsafe_allow_html=True,
             )
             lines_out.append(
-                f"{item['player']} | {item['side']} {item['line']} {item['stat']} @ {item['odds']:.2f} | xStat: {item['xstat']:.1f} | L{item['window']}: {item['hit_rate']:.0f}% | {ev_tag}"
+                f"{item['player']} | {item['side']} {item['line']} {item['stat']} @ {item['odds']:.2f} (L{item['window']}: {item['hit_rate']:.0f}%)"
             )
             if st.button("Remove", key=f"rm_{idx}"):
                 st.session_state.watchlist.pop(idx)
                 st.rerun()
             st.markdown("---")
 
-        st.text_area("Copy-paste slip summary", value="\n".join(lines_out), height=110)
-        if st.button("Clear Watchlist", use_container_width=True):
+        slip_text = (
+            "\n".join(lines_out)
+            + f"\n---\nCombined: {combined_odds:.2f}x | True Hit: {combined_hit_prob*100:.1f}% | EV: {parlay_ev:+.1f}% | Stake: {curr_sym}{stake:.2f} {curr_code} -> {curr_sym}{payout:,.2f}"
+        )
+        st.text_area("Copy-paste slip", value=slip_text, height=130)
+        if st.button("Clear Slip", use_container_width=True):
             st.session_state.watchlist = []
             st.rerun()
 
@@ -664,13 +782,119 @@ with st.sidebar:
 # VIEW 1: HOME
 # =============================================================================
 if st.session_state.view == "home":
-    st.markdown("# 🏀 EdgeLog NBA")
-    st.caption("Click any team for full roster, live injury/minutes-restriction flags, sportsbook lines, and Expected Stat (xStat) edges")
+    st.markdown(f"# 🔥 EdgeLog NBA `{APP_VERSION}`")
+    st.caption("Global prop research terminal • Live ESPN logs, sportsbook & alt lines, xStat edges, injury watch & parlay EV calculator")
 
-    tab_teams, tab_slate, tab_inj = st.tabs(
-        ["🏆 All 30 Teams", f"📅 Today's Slate ({len(scoreboard)})", f"🏥 Injury & Min Limit Watch ({len(injuries_map)})"]
+    tab_rec, tab_teams, tab_slate, tab_inj = st.tabs(
+        [
+            "🔥 Recommended Bets",
+            "🏆 All 30 Teams",
+            f"📅 Today's Slate ({len(scoreboard)})",
+            f"🏥 Injury & Min Limit ({len(injuries_map)})",
+        ]
     )
 
+    # ---------- TAB 1: RECOMMENDED BETS ----------
+    with tab_rec:
+        st.markdown("### ⚡ Auto-Ranked Top Edges")
+        st.caption("Compares live loaded sportsbook lines against each player's weighted **xStat** (45% L5 / 35% L10 / 20% Season PPM). Uses cached games—**zero extra Odds API credits**.")
+
+        if not st.session_state.game_props_cache:
+            st.info("No game props loaded yet. Go to **Today's Slate** (or open a team) and click **Fetch Game Props** for any matchup, then come back here.")
+        else:
+            if st.button("🚀 Scan Loaded Games for Best Props", use_container_width=True):
+                edges = []
+                with st.spinner("Scanning loaded players for xStat + EV edges..."):
+                    roster_lookup = {}
+                    for t in teams:
+                        ev_id = find_event_id_for_team(t["name"], odds_events)
+                        if ev_id and ev_id in st.session_state.game_props_cache:
+                            for p in fetch_team_roster(t["id"]):
+                                roster_lookup[p["name"].lower()] = (p, t, ev_id)
+
+                    checked = 0
+                    for ev_id, players_dict in st.session_state.game_props_cache.items():
+                        for p_low, stat_map in players_dict.items():
+                            if p_low not in roster_lookup or checked >= 35:
+                                continue
+                            p_obj, t_obj, _ = roster_lookup[p_low]
+                            if p_low in injuries_map and "out" in injuries_map[p_low]["status"].lower():
+                                continue
+                            df_g = fetch_player_gamelog_espn(p_obj["id"])
+                            if df_g.empty or len(df_g) < 3:
+                                continue
+                            checked += 1
+                            exp_m = float(df_g.head(10)["MIN"].mean())
+                            for stat_k, prop_info in stat_map.items():
+                                if stat_k not in df_g.columns:
+                                    continue
+                                xval, _ = compute_xstat(df_g, stat_k, exp_m)
+                                line_v = prop_info["line"]
+                                diff = xval - line_v
+                                side = "Over" if diff >= 0 else "Under"
+                                odds_v = prop_info["over_odds"] if side == "Over" else prop_info["under_odds"]
+                                odds_v = float(odds_v) if odds_v else 1.85
+                                l10_sub = df_g.head(10)
+                                hits = int((l10_sub[stat_k] > line_v).sum()) if side == "Over" else int((l10_sub[stat_k] < line_v).sum())
+                                hit_rate = (hits / len(l10_sub)) * 100
+                                ev_pct = ((hit_rate / 100.0) * odds_v - 1.0) * 100
+                                edges.append(
+                                    {
+                                        "player": p_obj["name"],
+                                        "team": t_obj["abbr"],
+                                        "stat": stat_k,
+                                        "side": side,
+                                        "line": line_v,
+                                        "odds": odds_v,
+                                        "xstat": xval,
+                                        "edge": abs(diff),
+                                        "signed_edge": diff,
+                                        "hit_rate": hit_rate,
+                                        "window": len(l10_sub),
+                                        "ev_pct": ev_pct,
+                                        "book": prop_info["book"],
+                                    }
+                                )
+                edges.sort(key=lambda x: (x["ev_pct"], x["edge"]), reverse=True)
+                st.session_state.recommended_edges = edges[:20]
+
+            if st.session_state.recommended_edges:
+                for idx, e in enumerate(st.session_state.recommended_edges):
+                    badge_col = "#00f59b" if e["side"] == "Over" else "#ff2e93"
+                    c_info, c_btn = st.columns([4.5, 1.2])
+                    with c_info:
+                        st.markdown(
+                            f'<div class="rec-card">'
+                            f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+                            f'<div><b style="font-size:1.0rem;color:#fff;">{e["player"]}</b> <span style="color:#94a3b8;font-size:0.82rem;">({e["team"]})</span>'
+                            f' &nbsp; <b style="color:{badge_col};">{e["side"].upper()} {e["line"]} {e["stat"]}</b> @ <b>{e["odds"]:.2f}</b></div>'
+                            f'<div style="font-size:0.85rem;font-weight:800;color:#fbbf24;">EV: {e["ev_pct"]:+.1f}%</div>'
+                            f'</div>'
+                            f'<div style="font-size:0.8rem;color:#94a3b8;margin-top:4px;">'
+                            f'xStat: <b style="color:#38bdf8;">{e["xstat"]:.1f}</b> ({e["signed_edge"]:+.1f}) &nbsp;|&nbsp; '
+                            f'L{e["window"]} Hit: <b>{e["hit_rate"]:.0f}%</b> &nbsp;|&nbsp; Book: {e["book"]}'
+                            f'</div></div>',
+                            unsafe_allow_html=True,
+                        )
+                    with c_btn:
+                        st.write("")
+                        if st.button("+ Add to Slip", key=f"rec_add_{idx}", use_container_width=True):
+                            st.session_state.watchlist.append(
+                                {
+                                    "player": e["player"],
+                                    "team": e["team"],
+                                    "stat": e["stat"],
+                                    "side": e["side"],
+                                    "line": e["line"],
+                                    "xstat": e["xstat"],
+                                    "odds": e["odds"],
+                                    "window": e["window"],
+                                    "hit_rate": e["hit_rate"],
+                                }
+                            )
+                            st.rerun()
+
+    # ---------- TAB 2: TEAMS ----------
     with tab_teams:
         c_search, c_toggle = st.columns([3, 1])
         with c_search:
@@ -702,37 +926,29 @@ if st.session_state.view == "home":
                     with col:
                         today_tag = playing_today.get(team["abbr"], "Off today")
                         st.markdown(
-                            f"""
-                            <div class="team-card">
-                                <img src="{team['logo']}" class="team-logo" />
-                                <p class="team-name">{team['name']}</p>
-                                <p class="team-meta">{today_tag}</p>
-                            </div>
-                            """,
+                            f'<div class="team-card">'
+                            f'<img src="{team["logo"]}" class="team-logo" />'
+                            f'<p class="team-name">{team["name"]}</p>'
+                            f'<p class="team-meta">{today_tag}</p>'
+                            f'</div>',
                             unsafe_allow_html=True,
                         )
                         if st.button(f"Open {team['abbr']}", key=f"team_{team['id']}", use_container_width=True):
                             go_roster(team)
                             st.rerun()
 
+    # ---------- TAB 3: TODAY'S SLATE ----------
     with tab_slate:
         if not scoreboard:
             st.info("No games listed on today's ESPN scoreboard.")
         else:
             for idx, g in enumerate(scoreboard):
                 st.markdown(
-                    f"""
-                    <div class="game-card">
-                        <div style="display:flex;justify-content:space-between;align-items:center;">
-                            <div style="font-size:1.05rem;font-weight:700;">
-                                {g['away_short']} ({g['away_score']}) &nbsp;@&nbsp; {g['home_short']} ({g['home_score']})
-                            </div>
-                            <div style="font-size:0.85rem;color:#38bdf8;font-weight:600;">
-                                {g['status']} • {g['time_trt']}
-                            </div>
-                        </div>
-                    </div>
-                    """,
+                    f'<div class="game-card">'
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+                    f'<div style="font-size:1.05rem;font-weight:800;">{g["away_short"]} ({g["away_score"]}) &nbsp;@&nbsp; {g["home_short"]} ({g["home_score"]})</div>'
+                    f'<div style="font-size:0.85rem;color:#00f59b;font-weight:700;">{g["status"]} • {g["time_str"]}</div>'
+                    f'</div></div>',
                     unsafe_allow_html=True,
                 )
                 b1, b2, b3, _ = st.columns([1.3, 1.3, 1.8, 3.6])
@@ -751,14 +967,18 @@ if st.session_state.view == "home":
                     if odds_key and ev_id:
                         cached_label = "✓ Props Loaded" if ev_id in st.session_state.game_props_cache else "Fetch Game Props"
                         if st.button(cached_label, key=f"fp_{idx}", use_container_width=True):
-                            mkts = tuple(STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in STAT_TO_ODDS_MARKET)
+                            mkts = [STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in STAT_TO_ODDS_MARKET]
+                            if include_alt:
+                                mkts += [ALT_STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in ALT_STAT_TO_ODDS_MARKET]
                             with st.spinner("Batch-fetching all players' lines for this game..."):
-                                props_data, rem = fetch_event_props_batch(odds_key, ev_id, mkts, odds_region)
-                            st.session_state.game_props_cache[ev_id] = props_data
+                                std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region)
+                            st.session_state.game_props_cache[ev_id] = std_p
+                            st.session_state.game_alt_props_cache[ev_id] = alt_p
                             if rem is not None:
                                 st.session_state.odds_remaining = rem
                             st.rerun()
 
+    # ---------- TAB 4: INJURIES ----------
     with tab_inj:
         if not injuries_map:
             st.info("Could not load ESPN injury report right now.")
@@ -770,7 +990,6 @@ if st.session_state.view == "home":
                 status_filter = st.selectbox("Status", ["All", "Out", "Questionable", "Day-To-Day", "Doubtful"])
             with f3:
                 only_min_res = st.checkbox("Minutes restrictions only", value=False)
-
             inj_df = pd.DataFrame(injuries_map.values())
             if inj_search:
                 m = (
@@ -782,7 +1001,6 @@ if st.session_state.view == "home":
                 inj_df = inj_df[inj_df["status"].str.contains(status_filter, case=False, na=False)]
             if only_min_res:
                 inj_df = inj_df[inj_df["minutes_restriction"]]
-
             inj_df["Min Limit?"] = inj_df["minutes_restriction"].apply(lambda x: "⚠️ YES" if x else "")
             st.dataframe(
                 inj_df[["player", "team", "status", "type", "Min Limit?", "return_date", "comment"]].rename(
@@ -800,7 +1018,7 @@ if st.session_state.view == "home":
             )
 
 # =============================================================================
-# VIEW 2: TEAM ROSTER (Shows live sportsbook PTS line badge if loaded)
+# VIEW 2: TEAM ROSTER
 # =============================================================================
 elif st.session_state.view == "roster" and st.session_state.selected_team:
     team = st.session_state.selected_team
@@ -815,10 +1033,13 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
         if odds_key and ev_id:
             if ev_id not in st.session_state.game_props_cache:
                 if st.button(f"⚡ Batch-Load Live Prop Lines for {team['abbr']}'s Game"):
-                    mkts = tuple(STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in STAT_TO_ODDS_MARKET)
+                    mkts = [STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in STAT_TO_ODDS_MARKET]
+                    if include_alt:
+                        mkts += [ALT_STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in ALT_STAT_TO_ODDS_MARKET]
                     with st.spinner("Fetching all player props for this game in one call..."):
-                        props_data, rem = fetch_event_props_batch(odds_key, ev_id, mkts, odds_region)
-                    st.session_state.game_props_cache[ev_id] = props_data
+                        std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region)
+                    st.session_state.game_props_cache[ev_id] = std_p
+                    st.session_state.game_alt_props_cache[ev_id] = alt_p
                     if rem is not None:
                         st.session_state.odds_remaining = rem
                     st.rerun()
@@ -853,7 +1074,7 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
                     p_props = game_props.get(p["name"].lower(), {})
                     pts_tag = ""
                     if "PTS" in p_props:
-                        pts_tag = f"<div style='font-size:0.74rem;color:#38bdf8;margin-top:4px;font-weight:600;'>PTS Line: {p_props['PTS']['line']} ({p_props['PTS']['book']})</div>"
+                        pts_tag = f"<div style='font-size:0.74rem;color:#00f59b;margin-top:4px;font-weight:700;'>PTS Line: {p_props['PTS']['line']} ({p_props['PTS']['book']})</div>"
 
                     img_html = (
                         f'<img src="{p["headshot"]}" style="width:62px;height:46px;object-fit:cover;border-radius:8px;" />'
@@ -866,19 +1087,18 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
                         f'<div style="display:flex;align-items:center;gap:10px;">'
                         f'{img_html}'
                         f'<div>'
-                        f'<div style="font-weight:700;font-size:0.93rem;color:#f8fafc;">{p["name"]}</div>'
+                        f'<div style="font-weight:800;font-size:0.93rem;color:#ffffff;">{p["name"]}</div>'
                         f'<div style="font-size:0.78rem;color:#94a3b8;margin-bottom:4px;">{jersey_txt}{p["pos"]}</div>'
                         f'{pill}{pts_tag}'
                         f'</div></div></div>',
                         unsafe_allow_html=True,
                     )
-
                     if st.button("View L10 + xStat", key=f"pl_{team['id']}_{p['id']}", use_container_width=True):
                         go_player(p, team)
                         st.rerun()
 
 # =============================================================================
-# VIEW 3: PLAYER L10 ANALYZER + xStat MODEL + LIVE ODDS
+# VIEW 3: PLAYER ANALYZER (+ Alt Line Picker)
 # =============================================================================
 elif st.session_state.view == "player" and st.session_state.selected_player:
     team = st.session_state.selected_team
@@ -951,13 +1171,13 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
         if df_w.empty:
             st.warning("No games match the current split/minute filters.")
         else:
-            # Look up auto-fetched sportsbook line for this player/stat
             ev_id = find_event_id_for_team(team["name"], odds_events) if team else None
             live_prop = None
-            if ev_id and ev_id in st.session_state.game_props_cache:
-                live_prop = st.session_state.game_props_cache[ev_id].get(player["name"].lower(), {}).get(stat_label)
+            alt_lines = []
+            if ev_id:
+                live_prop = st.session_state.game_props_cache.get(ev_id, {}).get(player["name"].lower(), {}).get(stat_label)
+                alt_lines = st.session_state.game_alt_props_cache.get(ev_id, {}).get(player["name"].lower(), {}).get(stat_label, [])
 
-            # Auto-fallback to L10/window average if no live sportsbook line found
             if live_prop:
                 default_line = float(live_prop["line"])
                 default_over_odds = float(live_prop["over_odds"]) if live_prop.get("over_odds") else 1.85
@@ -967,51 +1187,57 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 default_over_odds = 1.85
                 line_source_label = "L10/Avg Fallback"
 
-            # Expected Minutes override slider (auto-starts from filtered window avg)
+            # Optional Alt-Line Dropdown
+            selected_alt = None
+            if alt_lines:
+                alt_labels = ["Standard / Manual"] + [
+                    f"{a['side']} {a['line']} @ {a['odds']:.2f} ({a['book']})" for a in alt_lines
+                ]
+                pick_alt_txt = st.selectbox("🎯 Quick-Pick Alt Line", alt_labels, index=0)
+                if pick_alt_txt != "Standard / Manual":
+                    selected_alt = alt_lines[alt_labels.index(pick_alt_txt) - 1]
+                    default_line = selected_alt["line"]
+                    default_over_odds = selected_alt["odds"]
+                    line_source_label = f"Alt ({selected_alt['book']})"
+
             default_exp_min = float(min(48.0, max(10.0, round(df_w["MIN"].mean() * 2) / 2)))
             exp_min = st.slider(
-                "Expected Minutes (drag down if player is on a minutes restriction)",
+                "Expected Minutes (drag down if on a minutes restriction)",
                 min_value=8.0,
                 max_value=44.0,
                 value=default_exp_min,
                 step=0.5,
             )
 
-            xstat_val, weighted_ppm = compute_xstat(raw_df[raw_df["MIN"] >= 20] if skip_low_min and len(raw_df[raw_df["MIN"] >= 20]) >= 3 else raw_df, stat_label, exp_min)
+            base_df = raw_df[raw_df["MIN"] >= 20] if skip_low_min and len(raw_df[raw_df["MIN"] >= 20]) >= 3 else raw_df
+            xstat_val, weighted_ppm = compute_xstat(base_df, stat_label, exp_min)
 
             lc1, lc2, lc3, lc4 = st.columns([1.4, 1.1, 1.2, 1.4])
             with lc1:
-                line_val = st.number_input(
-                    f"Prop Line — {line_source_label}",
-                    min_value=0.0,
-                    max_value=100.0,
-                    value=float(default_line),
-                    step=0.5,
-                )
+                line_val = st.number_input(f"Prop Line — {line_source_label}", min_value=0.0, max_value=100.0, value=float(default_line), step=0.5)
             with lc2:
-                pick_side = st.selectbox("Side", ["Over", "Under"], index=0)
+                side_idx = 1 if (selected_alt and selected_alt["side"].lower() == "under") else 0
+                pick_side = st.selectbox("Side", ["Over", "Under"], index=side_idx)
             with lc3:
-                default_odds = (
-                    float(live_prop["under_odds"])
-                    if (live_prop and pick_side == "Under" and live_prop.get("under_odds"))
-                    else default_over_odds
-                )
+                if selected_alt:
+                    default_odds = float(selected_alt["odds"])
+                elif live_prop and pick_side == "Under" and live_prop.get("under_odds"):
+                    default_odds = float(live_prop["under_odds"])
+                else:
+                    default_odds = default_over_odds
                 pick_odds = st.number_input("Decimal Odds", min_value=1.01, max_value=20.0, value=default_odds, step=0.01)
             with lc4:
                 st.write("")
                 st.write("")
-                add_clicked = st.button("+ Add to Watchlist", use_container_width=True)
+                add_clicked = st.button("+ Add to Parlay Slip", use_container_width=True)
 
-            # Visual Edge Banner
             edge_val = xstat_val - line_val
             edge_label, edge_css = grade_edge(edge_val, stat_label)
             st.markdown(
-                f"""
-                <div class="edge-banner {edge_css}">
-                    <span>⚡ {edge_label} &nbsp;|&nbsp; xStat: {xstat_val:.1f} vs Line: {line_val:.1f} ({edge_val:+.1f})</span>
-                    <span style="font-size:0.85rem;font-weight:600;">Weighted PPM: {weighted_ppm:.2f} × {exp_min:.1f} min</span>
-                </div>
-                """,
+                f'<div class="edge-banner {edge_css}">'
+                f'<span>⚡ {edge_label} &nbsp;|&nbsp; xStat: {xstat_val:.1f} vs Line: {line_val:.1f} ({edge_val:+.1f})</span>'
+                f'<span style="font-size:0.85rem;font-weight:700;">Weighted PPM: {weighted_ppm:.2f} × {exp_min:.1f} min</span>'
+                f'</div>',
                 unsafe_allow_html=True,
             )
 
@@ -1031,6 +1257,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 st.session_state.watchlist.append(
                     {
                         "player": player["name"],
+                        "team": team["abbr"] if team else "",
                         "stat": stat_label,
                         "side": pick_side,
                         "line": line_val,
@@ -1040,7 +1267,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                         "hit_rate": hit_rate,
                     }
                 )
-                st.success(f"Added **{player['name']} {pick_side} {line_val} {stat_label}** to Watchlist!")
+                st.success(f"Added **{player['name']} {pick_side} {line_val} {stat_label}** to Parlay Slip!")
 
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric(f"L{total} {pick_side} Hit %", f"{hit_rate:.0f}%", f"{overs}O / {unders}U / {pushes}P")
@@ -1049,12 +1276,11 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
             k4.metric(f"L{total} Avg MIN", f"{df_w['MIN'].mean():.1f}", f"Set: {exp_min:.1f}")
             k5.metric("Hist. EV @ Odds", f"{ev_pct:+.1f}%", f"Imp: {(1/pick_odds)*100:.1f}%")
 
-            # Chart with BOTH Sportsbook Line (Amber) & Expected Stat (Sky Blue)
             chart_df = df_w.iloc[::-1].copy()
             chart_df["Label"] = chart_df["Date"] + "<br>" + chart_df["Matchup"]
             bar_colors = [
-                "#22c55e" if (r == "OVER" and pick_side == "Over") or (r == "UNDER" and pick_side == "Under")
-                else ("#64748b" if r == "PUSH" else "#ef4444")
+                "#00f59b" if (r == "OVER" and pick_side == "Over") or (r == "UNDER" and pick_side == "Under")
+                else ("#64748b" if r == "PUSH" else "#ff2e93")
                 for r in chart_df["Result"]
             ]
 
@@ -1076,33 +1302,18 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     ),
                 )
             )
-            fig.add_hline(
-                y=line_val,
-                line_dash="dash",
-                line_color="#f59e0b",
-                line_width=2,
-                annotation_text=f"Line: {line_val}",
-                annotation_position="top right",
-            )
-            fig.add_hline(
-                y=xstat_val,
-                line_dash="dot",
-                line_color="#38bdf8",
-                line_width=2.5,
-                annotation_text=f"xStat: {xstat_val:.1f}",
-                annotation_position="top left",
-            )
+            fig.add_hline(y=line_val, line_dash="dash", line_color="#fbbf24", line_width=2.5, annotation_text=f"Line: {line_val}", annotation_position="top right")
+            fig.add_hline(y=xstat_val, line_dash="dot", line_color="#38bdf8", line_width=2.5, annotation_text=f"xStat: {xstat_val:.1f}", annotation_position="top left")
             fig.update_layout(
-                paper_bgcolor="#090d14",
-                plot_bgcolor="#111827",
-                font=dict(color="#e2e8f0"),
+                paper_bgcolor="#06070a",
+                plot_bgcolor="#0d111d",
+                font=dict(color="#f8fafc"),
                 height=390,
                 margin=dict(l=20, r=20, t=40, b=40),
                 yaxis_title=stat_label,
             )
             st.plotly_chart(fig, use_container_width=True)
 
-            # Live Minutes & Remaining-Line Calculator
             with st.expander("⏱️ Live Minutes & Remaining-Line Calculator", expanded=False):
                 m1, m2, m3, m4 = st.columns(4)
                 with m1:
@@ -1113,20 +1324,17 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     proj_min = st.number_input("Expected Total Minutes", min_value=1.0, max_value=48.0, value=float(exp_min), step=0.5)
                 with m4:
                     live_line = st.number_input("Current Live Line", min_value=0.0, max_value=100.0, value=float(line_val), step=0.5)
-
                 rem_min = max(0.0, proj_min - live_min)
                 live_ppm = live_stat / live_min if live_min > 0 else weighted_ppm
                 blended_ppm = (0.60 * weighted_ppm) + (0.40 * live_ppm)
                 proj_final = live_stat + (rem_min * blended_ppm)
                 needed = max(0.0, live_line - live_stat)
-
                 o1, o2, o3, o4 = st.columns(4)
                 o1.metric("Remaining Min", f"{rem_min:.1f}")
                 o2.metric("Need for Over", f"{needed:.1f}")
                 o3.metric("Weighted / Live PPM", f"{weighted_ppm:.2f} / {live_ppm:.2f}")
                 o4.metric("Blended Proj Final", f"{proj_final:.1f}", f"{proj_final - live_line:+.1f} vs live line")
 
-            # Game Log Table
             st.markdown(f"#### Last {total} Games Log")
             show_cols = ["Date", "Matchup", "WL", "Score", "MIN", stat_label, "Line", "Diff", "Result", "FGA", "3PA", "FTA", "TO"]
             avail = [c for c in show_cols if c in df_w.columns]
