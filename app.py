@@ -576,7 +576,6 @@ def fetch_event_props_batch(
                         {"side": side.capitalize(), "line": float(point), "odds": float(price), "book": book_title}
                     )
 
-    # Deduplicate and sort alt lines cleanly
     for p_name, stat_dict in parsed_alt.items():
         for s_key, items in stat_dict.items():
             seen = set()
@@ -729,7 +728,6 @@ with st.sidebar:
         profit = payout - stake
         q_kelly_amt = bankroll * kelly_fraction(combined_hit_prob, combined_odds, fraction=0.25)
 
-        # Correlation / Same-Team Check
         team_counts = {}
         for it in st.session_state.watchlist:
             tm = it.get("team", "")
@@ -794,17 +792,17 @@ if st.session_state.view == "home":
         ]
     )
 
-    # ---------- TAB 1: RECOMMENDED BETS ----------
+    # ---------- TAB 1: RECOMMENDED BETS (NO 35-PLAYER CAP) ----------
     with tab_rec:
         st.markdown("### ⚡ Auto-Ranked Top Edges")
-        st.caption("Compares live loaded sportsbook lines against each player's weighted **xStat** (45% L5 / 35% L10 / 20% Season PPM). Uses cached games—**zero extra Odds API credits**.")
+        st.caption("Compares live loaded sportsbook lines against each player's weighted **xStat** (45% L5 / 35% L10 / 20% Season PPM). Scans **every loaded game** with **zero extra Odds API credits**.")
 
         if not st.session_state.game_props_cache:
             st.info("No game props loaded yet. Go to **Today's Slate** (or open a team) and click **Fetch Game Props** for any matchup, then come back here.")
         else:
-            if st.button("🚀 Scan Loaded Games for Best Props", use_container_width=True):
+            if st.button("🚀 Scan ALL Loaded Games for Best Props", use_container_width=True):
                 edges = []
-                with st.spinner("Scanning loaded players for xStat + EV edges..."):
+                with st.spinner("Scanning every loaded player for xStat + EV edges..."):
                     roster_lookup = {}
                     for t in teams:
                         ev_id = find_event_id_for_team(t["name"], odds_events)
@@ -812,10 +810,9 @@ if st.session_state.view == "home":
                             for p in fetch_team_roster(t["id"]):
                                 roster_lookup[p["name"].lower()] = (p, t, ev_id)
 
-                    checked = 0
                     for ev_id, players_dict in st.session_state.game_props_cache.items():
                         for p_low, stat_map in players_dict.items():
-                            if p_low not in roster_lookup or checked >= 35:
+                            if p_low not in roster_lookup:
                                 continue
                             p_obj, t_obj, _ = roster_lookup[p_low]
                             if p_low in injuries_map and "out" in injuries_map[p_low]["status"].lower():
@@ -823,7 +820,6 @@ if st.session_state.view == "home":
                             df_g = fetch_player_gamelog_espn(p_obj["id"])
                             if df_g.empty or len(df_g) < 3:
                                 continue
-                            checked += 1
                             exp_m = float(df_g.head(10)["MIN"].mean())
                             for stat_k, prop_info in stat_map.items():
                                 if stat_k not in df_g.columns:
@@ -856,7 +852,7 @@ if st.session_state.view == "home":
                                     }
                                 )
                 edges.sort(key=lambda x: (x["ev_pct"], x["edge"]), reverse=True)
-                st.session_state.recommended_edges = edges[:20]
+                st.session_state.recommended_edges = edges[:50]
 
             if st.session_state.recommended_edges:
                 for idx, e in enumerate(st.session_state.recommended_edges):
@@ -1187,7 +1183,6 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 default_over_odds = 1.85
                 line_source_label = "L10/Avg Fallback"
 
-            # Optional Alt-Line Dropdown
             selected_alt = None
             if alt_lines:
                 alt_labels = ["Standard / Manual"] + [
