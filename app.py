@@ -1,7 +1,9 @@
+import base64
+import io
 import math
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -10,11 +12,18 @@ import requests
 import streamlit as st
 from scipy.stats import nbinom, norm, poisson
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
 # -----------------------------------------------------------------------------
 # Page Config & Dopamine Neon Dark Theme
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="EdgeLog NBA v0.7 | Game-by-Game Prop & Parlay Terminal",
+    page_title="EdgeLog NBA v0.8 | Personal Prop, Track Record & Slip Terminal",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -83,6 +92,26 @@ st.markdown(
         padding: 12px 16px;
         margin-bottom: 8px;
         box-shadow: 0 0 16px rgba(0, 245, 155, 0.12);
+    }
+    .track-banner {
+        background: linear-gradient(90deg, rgba(139, 92, 246, 0.18), rgba(15, 23, 42, 0.92), rgba(0, 245, 155, 0.14));
+        border: 1px solid rgba(0, 245, 155, 0.42);
+        border-radius: 12px;
+        padding: 11px 16px;
+        margin: 4px 0 14px 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        justify-content: space-between;
+        align-items: center;
+        box-shadow: 0 0 18px rgba(139, 92, 246, 0.14);
+    }
+    .mate-box {
+        background: linear-gradient(135deg, rgba(255, 46, 147, 0.12), rgba(15, 23, 42, 0.9));
+        border: 1px solid rgba(251, 191, 36, 0.48);
+        border-radius: 12px;
+        padding: 12px 16px;
+        margin: 8px 0 10px 0;
     }
     .pill-healthy {
         display: inline-block;
@@ -180,8 +209,30 @@ st.markdown(
 # -----------------------------------------------------------------------------
 # Endpoints & Constants
 # -----------------------------------------------------------------------------
-APP_VERSION = "v0.7"
+APP_VERSION = "v0.8"
 DEFAULT_LEAGUE_PACE = 99.5
+TRACK_LOG_FILE = "track_record.csv"
+
+TRACK_COLUMNS = [
+    "pick_id",
+    "logged_at_trt",
+    "slate_date",
+    "player_id",
+    "player",
+    "team",
+    "stat",
+    "side",
+    "line",
+    "odds",
+    "xstat",
+    "model_prob_pct",
+    "ev_pct",
+    "source",
+    "status",
+    "actual",
+    "units",
+    "graded_at_trt",
+]
 
 ESPN_TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 ESPN_ROSTER_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/roster"
@@ -233,6 +284,7 @@ CURRENCIES = {
 }
 
 LOCAL_TZ = ZoneInfo("Europe/Istanbul")
+ET_TZ = ZoneInfo("America/New_York")
 
 RESTRICTION_KEYWORDS = [
     r"minute[s]?\s+restriction",
@@ -244,6 +296,421 @@ RESTRICTION_KEYWORDS = [
     r"return(?:ing)?\s+from\s+injury",
     r"capped\s+at",
 ]
+
+# -----------------------------------------------------------------------------
+# Secrets Helpers
+# -----------------------------------------------------------------------------
+def get_secret_str(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+def get_default_odds_key() -> str:
+    return get_secret_str("ODDS_API_KEY")
+
+
+def get_github_log_config() -> tuple[str, str, str]:
+    return (
+        get_secret_str("GITHUB_TOKEN"),
+        get_secret_str("GITHUB_LOG_REPO"),
+        get_secret_str("GITHUB_LOG_BRANCH", "main") or "main",
+    )
+
+
+# -----------------------------------------------------------------------------
+# Track Record Storage (Local CSV + Optional Private GitHub Repo Sync)
+# -----------------------------------------------------------------------------
+def _empty_track_df() -> pd.DataFrame:
+    return pd.DataFrame(columns=TRACK_COLUMNS)
+
+
+def _normalize_track_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return _empty_track_df()
+    out = df.copy()
+    for col in TRACK_COLUMNS:
+        if col not in out.columns:
+            out[col] = ""
+    out = out[TRACK_COLUMNS]
+    for str_col in ["pick_id", "logged_at_trt", "slate_date", "player_id", "player", "team", "stat", "side", "source", "status", "graded_at_trt"]:
+        out[str_col] = out[str_col].fillna("").astype(str)
+    for num_col in ["line", "odds", "xstat", "model_prob_pct", "ev_pct", "actual", "units"]:
+        out[num_col] = pd.to_numeric(out[num_col], errors="coerce")
+    out["status"] = out["status"].replace("", "PENDING")
+    out = out.drop_duplicates(subset=["pick_id"], keep="first").reset_index(drop=True)
+    return out
+
+
+def _read_track_csv_text(csv_text: str) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(
+            io.StringIO(csv_text),
+            dtype={"pick_id": str, "player_id": str, "slate_date": str, "status": str, "source": str},
+        )
+        return _normalize_track_df(df)
+    except Exception:
+        return _empty_track_df()
+
+
+def load_track_record() -> tuple[pd.DataFrame, str]:
+    gh_token, gh_repo, gh_branch = get_github_log_config()
+    if gh_token and gh_repo:
+        url = f"https://api.github.com/repos/{gh_repo}/contents/{TRACK_LOG_FILE}"
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        try:
+            r = requests.get(url, headers=headers, params={"ref": gh_branch}, timeout=12)
+            if r.status_code == 200:
+                b64_data = r.json().get("content", "")
+                csv_text = base64.b64decode(b64_data).decode("utf-8")
+                return _read_track_csv_text(csv_text), f"GitHub Sync ({gh_repo} • {gh_branch})"
+            if r.status_code == 404:
+                return _empty_track_df(), f"GitHub Sync ({gh_repo} • {gh_branch}, new file)"
+        except Exception:
+            pass
+    if os.path.exists(TRACK_LOG_FILE):
+        try:
+            with open(TRACK_LOG_FILE, "r", encoding="utf-8") as f:
+                return _read_track_csv_text(f.read()), "Local CSV (resets on cloud reboot)"
+        except Exception:
+            pass
+    return _empty_track_df(), "Local CSV (resets on cloud reboot)"
+
+
+def save_track_record(df: pd.DataFrame) -> tuple[bool, str]:
+    norm_df = _normalize_track_df(df)
+    csv_text = norm_df.to_csv(index=False)
+    try:
+        with open(TRACK_LOG_FILE, "w", encoding="utf-8") as f:
+            f.write(csv_text)
+    except Exception:
+        pass
+
+    gh_token, gh_repo, gh_branch = get_github_log_config()
+    if gh_token and gh_repo:
+        url = f"https://api.github.com/repos/{gh_repo}/contents/{TRACK_LOG_FILE}"
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        sha = None
+        try:
+            rg = requests.get(url, headers=headers, params={"ref": gh_branch}, timeout=12)
+            if rg.status_code == 200:
+                sha = rg.json().get("sha")
+            elif rg.status_code not in (404,):
+                return False, f"GitHub read failed (HTTP {rg.status_code}); saved locally."
+            payload = {
+                "message": f"EdgeLog update {datetime.now(LOCAL_TZ).strftime('%Y-%m-%d %H:%M TRT')}",
+                "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+                "branch": gh_branch,
+            }
+            if sha:
+                payload["sha"] = sha
+            rp = requests.put(url, headers=headers, json=payload, timeout=15)
+            if rp.status_code in (200, 201):
+                return True, f"Synced to {gh_repo} ({gh_branch})."
+            return False, f"GitHub write failed (HTTP {rp.status_code}); saved locally."
+        except Exception as exc:
+            return False, f"GitHub sync error ({exc}); saved locally."
+    return True, "Saved to local CSV."
+
+
+def make_pick_id(slate_date: str, player_id: str, player_name: str, stat: str, side: str, line: float, source: str) -> str:
+    pid_part = player_id or re.sub(r"\W+", "_", player_name.lower())
+    return f"{slate_date}|{pid_part}|{stat}|{side}|{line:g}|{source}"
+
+
+def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
+    df = _normalize_track_df(st.session_state.track_record_df)
+    existing_ids = set(df["pick_id"].tolist())
+    now_trt = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    new_rows = []
+    for it in items:
+        s_date = str(it.get("slate_date") or st.session_state.slate_date.strftime("%Y-%m-%d"))
+        p_id = str(it.get("player_id") or "")
+        p_name = str(it.get("player") or "")
+        stat_k = str(it.get("stat") or "")
+        side_k = str(it.get("side") or "Over")
+        line_v = float(it.get("line", 0.0))
+        odds_v = float(it.get("odds", 1.85))
+        xstat_v = float(it.get("xstat", line_v))
+        prob_pct = float(it.get("model_prob_pct", it.get("hit_rate", 50.0)))
+        ev_v = float(it.get("ev_pct", ((prob_pct / 100.0) * odds_v - 1.0) * 100))
+        src = str(it.get("source") or "Bot")
+        pick_id = make_pick_id(s_date, p_id, p_name, stat_k, side_k, line_v, src)
+        if pick_id in existing_ids:
+            continue
+        existing_ids.add(pick_id)
+        new_rows.append(
+            {
+                "pick_id": pick_id,
+                "logged_at_trt": now_trt,
+                "slate_date": s_date,
+                "player_id": p_id,
+                "player": p_name,
+                "team": str(it.get("team") or ""),
+                "stat": stat_k,
+                "side": side_k,
+                "line": line_v,
+                "odds": odds_v,
+                "xstat": round(xstat_v, 2),
+                "model_prob_pct": round(prob_pct, 1),
+                "ev_pct": round(ev_v, 1),
+                "source": src,
+                "status": "PENDING",
+                "actual": float("nan"),
+                "units": 0.0,
+                "graded_at_trt": "",
+            }
+        )
+    if not new_rows:
+        return 0, "Already logged (duplicates skipped)."
+    updated = _normalize_track_df(pd.concat([pd.DataFrame(new_rows), df], ignore_index=True))
+    st.session_state.track_record_df = updated
+    _, msg = save_track_record(updated)
+    return len(new_rows), msg
+
+
+def compute_record_stats(df: pd.DataFrame) -> dict:
+    if df is None or df.empty:
+        return {"w": 0, "l": 0, "p": 0, "pending": 0, "hit_pct": 0.0, "units": 0.0, "roi_pct": 0.0, "avg_prob": 0.0}
+    graded = df[df["status"].isin(["WIN", "LOSS", "PUSH"])]
+    w = int((graded["status"] == "WIN").sum())
+    l = int((graded["status"] == "LOSS").sum())
+    p = int((graded["status"] == "PUSH").sum())
+    pending = int((df["status"] == "PENDING").sum())
+    decided = w + l
+    total_risked = w + l + p
+    units = float(graded["units"].fillna(0.0).sum()) if not graded.empty else 0.0
+    hit_pct = (w / decided * 100.0) if decided > 0 else 0.0
+    roi_pct = (units / total_risked * 100.0) if total_risked > 0 else 0.0
+    avg_prob = float(graded["model_prob_pct"].dropna().mean()) if (not graded.empty and graded["model_prob_pct"].notna().any()) else 0.0
+    return {"w": w, "l": l, "p": p, "pending": pending, "hit_pct": hit_pct, "units": units, "roi_pct": roi_pct, "avg_prob": avg_prob}
+
+
+# -----------------------------------------------------------------------------
+# Downloadable Dark Neon PNG Bet Slip Card (Pillow)
+# -----------------------------------------------------------------------------
+def _load_slip_font(size: int, bold: bool = False):
+    paths = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+        ]
+    )
+    for path in paths:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _text_width(draw, text: str, font) -> int:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return int(bbox[2] - bbox[0])
+
+
+def _truncate_text(draw, text: str, font, max_w: int) -> str:
+    if _text_width(draw, text, font) <= max_w:
+        return text
+    t = text
+    while len(t) > 4 and _text_width(draw, t + "...", font) > max_w:
+        t = t[:-1]
+    return t + "..."
+
+
+def _lerp_color(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
+def generate_slip_png(
+    watchlist: list[dict],
+    stake: float,
+    curr_sym: str,
+    show_stake: bool = True,
+) -> bytes | None:
+    if not HAS_PIL or not watchlist:
+        return None
+
+    W = 1000
+    PAD = 42
+    LEG_H = 114
+    LEG_GAP = 14
+    HEADER_H = 166
+    SUM_H = 148
+    FOOTER_H = 74
+    H = HEADER_H + 22 + len(watchlist) * (LEG_H + LEG_GAP) + 12 + SUM_H + FOOTER_H
+
+    img = Image.new("RGB", (W, H), (7, 9, 14))
+    draw = ImageDraw.Draw(img)
+
+    # Smooth obsidian-violet vertical backdrop
+    for y in range(H):
+        t = y / max(H - 1, 1)
+        col = _lerp_color((16, 13, 38), (5, 7, 11), t)
+        draw.line([(0, y), (W, y)], fill=col)
+
+    # Top neon gradient bar
+    for x in range(W):
+        t = x / max(W - 1, 1)
+        if t < 0.5:
+            col = _lerp_color((139, 92, 246), (56, 189, 248), t * 2.0)
+        else:
+            col = _lerp_color((56, 189, 248), (0, 245, 155), (t - 0.5) * 2.0)
+        draw.line([(x, 0), (x, 9)], fill=col)
+
+    # Subtle outer frame
+    draw.rounded_rectangle([14, 18, W - 14, H - 14], radius=24, outline=(52, 43, 98), width=2)
+
+    f_brand = _load_slip_font(36, bold=True)
+    f_ver = _load_slip_font(16, bold=True)
+    f_sub = _load_slip_font(19, bold=True)
+    f_meta = _load_slip_font(16, bold=False)
+    f_player = _load_slip_font(25, bold=True)
+    f_odds = _load_slip_font(22, bold=True)
+    f_pick = _load_slip_font(20, bold=True)
+    f_leg_meta = _load_slip_font(16, bold=False)
+    f_kpi_lbl = _load_slip_font(14, bold=True)
+    f_footer = _load_slip_font(15, bold=False)
+
+    # Header
+    draw.text((PAD, 42), "EDGELOG NBA", font=f_brand, fill=(255, 255, 255))
+    brand_w = _text_width(draw, "EDGELOG NBA", f_brand)
+    bx = PAD + brand_w + 14
+    draw.rounded_rectangle([bx, 50, bx + 64, 78], radius=14, fill=(39, 27, 74), outline=(139, 92, 246), width=2)
+    vw = _text_width(draw, APP_VERSION, f_ver)
+    draw.text((bx + (64 - vw) // 2, 54), APP_VERSION, font=f_ver, fill=(196, 181, 253))
+
+    slip_title = f"{len(watchlist)}-LEG PARLAY SLIP" if len(watchlist) > 1 else "SINGLE PROP PICK"
+    draw.text((PAD, 98), slip_title, font=f_sub, fill=(0, 245, 155))
+
+    date_txt = datetime.now(LOCAL_TZ).strftime("%b %d, %Y  •  %H:%M TRT")
+    dw = _text_width(draw, date_txt, f_meta)
+    draw.text((W - PAD - dw, 54), date_txt, font=f_meta, fill=(148, 163, 184))
+    tag_txt = "MODEL-GRADED CARD"
+    tw = _text_width(draw, tag_txt, f_ver)
+    draw.text((W - PAD - tw, 100), tag_txt, font=f_ver, fill=(56, 189, 248))
+
+    draw.line([(PAD, 146), (W - PAD, 146)], fill=(38, 44, 74), width=2)
+
+    # Legs
+    y = HEADER_H + 14
+    for item in watchlist:
+        side = str(item.get("side", "Over"))
+        is_over = side.lower() == "over"
+        accent = (0, 245, 155) if is_over else (255, 46, 147)
+        draw.rounded_rectangle([PAD, y, W - PAD, y + LEG_H], radius=16, fill=(18, 22, 42), outline=(44, 51, 88), width=2)
+        draw.rounded_rectangle([PAD + 2, y + 12, PAD + 9, y + LEG_H - 12], radius=4, fill=accent)
+
+        # Odds pill (right)
+        odds_v = float(item.get("odds", 1.85))
+        odds_txt = f"{odds_v:.2f}x"
+        pill_w = max(116, _text_width(draw, odds_txt, f_odds) + 34)
+        px2 = W - PAD - 20
+        px1 = px2 - pill_w
+        draw.rounded_rectangle([px1, y + 16, px2, y + 58], radius=12, fill=(26, 33, 64), outline=(56, 189, 248), width=2)
+        ow = _text_width(draw, odds_txt, f_odds)
+        draw.text((px1 + (pill_w - ow) // 2, y + 23), odds_txt, font=f_odds, fill=(255, 255, 255))
+
+        # Player Name + Team (left)
+        tm = item.get("team", "")
+        p_label = f"{item.get('player', '')} ({tm})" if tm else str(item.get("player", ""))
+        p_label = _truncate_text(draw, p_label, f_player, px1 - (PAD + 44))
+        draw.text((PAD + 26, y + 20), p_label, font=f_player, fill=(255, 255, 255))
+
+        # Line & stat (bottom left)
+        line_val = float(item.get("line", 0.0))
+        stat_txt = f"{side.upper()} {line_val:g} {item.get('stat', '')}"
+        draw.text((PAD + 26, y + 66), stat_txt, font=f_pick, fill=accent)
+
+        # Model stats (bottom right)
+        hit_r = float(item.get("hit_rate", 50.0))
+        xstat_v = float(item.get("xstat", line_val))
+        ev_v = ((hit_r / 100.0) * odds_v - 1.0) * 100.0
+        leg_meta = f"xStat {xstat_v:.1f}   •   Model {hit_r:.1f}%   •   EV {ev_v:+.1f}%"
+        mw = _text_width(draw, leg_meta, f_leg_meta)
+        draw.text((W - PAD - 22 - mw, y + 70), leg_meta, font=f_leg_meta, fill=(148, 163, 184))
+
+        y += LEG_H + LEG_GAP
+
+    # Summary panel
+    y += 10
+    combined_odds = math.prod(float(it.get("odds", 1.85)) for it in watchlist)
+    combined_prob = math.prod(float(it.get("hit_rate", 50.0)) / 100.0 for it in watchlist)
+    implied_prob = (1.0 / combined_odds * 100.0) if combined_odds > 0 else 0.0
+    parlay_ev = (combined_prob * combined_odds - 1.0) * 100.0
+    payout = stake * combined_odds
+
+    draw.rounded_rectangle([PAD, y, W - PAD, y + SUM_H], radius=18, fill=(12, 21, 39), outline=(0, 245, 155), width=2)
+    inner_w = W - 2 * PAD
+    col_w = inner_w / 4.0
+
+    kpis = [
+        ("COMBINED ODDS", f"{combined_odds:.2f}x", (255, 255, 255)),
+        ("MODEL HIT %", f"{combined_prob * 100:.1f}%", (56, 189, 248)),
+        ("MODEL EV", f"{parlay_ev:+.1f}%", (0, 245, 155) if parlay_ev >= 0 else (255, 46, 147)),
+        (
+            (f"PAYOUT ({curr_sym}{stake:,.0f})", f"{curr_sym}{payout:,.2f}", (251, 191, 36))
+            if show_stake
+            else ("IMPLIED %", f"{implied_prob:.1f}%", (203, 213, 225))
+        ),
+    ]
+
+    for i, (lbl, val, color) in enumerate(kpis):
+        cx1 = int(PAD + i * col_w)
+        if i > 0:
+            draw.line([(cx1, y + 26), (cx1, y + SUM_H - 26)], fill=(36, 52, 78), width=2)
+        lw = _text_width(draw, lbl, f_kpi_lbl)
+        draw.text((cx1 + int((col_w - lw) / 2), y + 32), lbl, font=f_kpi_lbl, fill=(148, 163, 184))
+
+        val_size = 33
+        f_val = _load_slip_font(val_size, bold=True)
+        while val_size > 20 and _text_width(draw, val, f_val) > col_w - 24:
+            val_size -= 2
+            f_val = _load_slip_font(val_size, bold=True)
+        vw = _text_width(draw, val, f_val)
+        draw.text((cx1 + int((col_w - vw) / 2), y + 66), val, font=f_val, fill=color)
+
+    # Footer watermark
+    fy = y + SUM_H + 26
+    draw.text((PAD, fy), "EdgeLog NBA  •  Personal xStat & EV Terminal", font=f_footer, fill=(100, 116, 139))
+    wm = "edgelog • personal card"
+    wmw = _text_width(draw, wm, f_footer)
+    draw.text((W - PAD - wmw, fy), wm, font=f_footer, fill=(100, 116, 139))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
 
 # -----------------------------------------------------------------------------
 # Empirical Bayes xStat & Distribution Probability Engine
@@ -308,9 +775,10 @@ def is_player_b2b(raw_df: pd.DataFrame) -> bool:
     if pd.isna(last_dt):
         return False
     try:
-        today_local = pd.Timestamp.now(tz=LOCAL_TZ).normalize().tz_localize(None)
-        last_norm = pd.Timestamp(last_dt).tz_convert(LOCAL_TZ).normalize().tz_localize(None) if last_dt.tzinfo else pd.Timestamp(last_dt).normalize()
-        return (today_local - last_norm).days == 1
+        today_et = pd.Timestamp.now(tz=ET_TZ).normalize().tz_localize(None)
+        ts_last = pd.Timestamp(last_dt)
+        last_norm = ts_last.tz_convert(ET_TZ).normalize().tz_localize(None) if ts_last.tzinfo else ts_last.normalize()
+        return (today_et - last_norm).days == 1
     except Exception:
         return False
 
@@ -320,6 +788,8 @@ def is_player_b2b(raw_df: pd.DataFrame) -> bool:
 # -----------------------------------------------------------------------------
 if "view" not in st.session_state:
     st.session_state.view = "home"  # home | game | roster | player
+if "slate_date" not in st.session_state:
+    st.session_state.slate_date = datetime.now(ET_TZ).date()
 if "selected_game" not in st.session_state:
     st.session_state.selected_game = None
 if "selected_team" not in st.session_state:
@@ -336,6 +806,18 @@ if "game_alt_props_cache" not in st.session_state:
     st.session_state.game_alt_props_cache = {}
 if "recommended_edges" not in st.session_state:
     st.session_state.recommended_edges = []
+if "track_record_df" not in st.session_state:
+    df_init, src_label = load_track_record()
+    st.session_state.track_record_df = df_init
+    st.session_state.track_storage_label = src_label
+
+
+def shift_slate_date(days: int):
+    st.session_state.slate_date = st.session_state.slate_date + timedelta(days=days)
+
+
+def reset_slate_today():
+    st.session_state.slate_date = datetime.now(ET_TZ).date()
 
 
 def go_home():
@@ -368,13 +850,11 @@ def go_player(player_dict, team_dict=None, game_dict=None):
     st.session_state.selected_player = player_dict
 
 
-def get_default_odds_key() -> str:
-    try:
-        if "ODDS_API_KEY" in st.secrets:
-            return str(st.secrets["ODDS_API_KEY"]).strip()
-    except Exception:
-        pass
-    return os.getenv("ODDS_API_KEY", "").strip()
+def apply_wo_adjustments(min_key: str, role_key: str, new_min: float | None, new_role: float | None):
+    if new_min is not None:
+        st.session_state[min_key] = float(min(44.0, max(8.0, round(new_min * 2) / 2)))
+    if new_role is not None:
+        st.session_state[role_key] = float(min(1.50, max(0.50, round(new_role, 2))))
 
 
 # -----------------------------------------------------------------------------
@@ -406,9 +886,9 @@ def fetch_espn_teams() -> list[dict]:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_espn_scoreboard() -> list[dict]:
+def fetch_espn_scoreboard(date_str: str) -> list[dict]:
     try:
-        r = requests.get(ESPN_SCOREBOARD_URL, timeout=12)
+        r = requests.get(ESPN_SCOREBOARD_URL, params={"dates": date_str}, timeout=12)
         r.raise_for_status()
         data = r.json()
     except Exception:
@@ -424,10 +904,16 @@ def fetch_espn_scoreboard() -> list[dict]:
         raw_date = event.get("date", "")
         try:
             dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-            tip_str = dt_utc.astimezone(LOCAL_TZ).strftime("%b %d, %H:%M")
+            tip_str = dt_utc.astimezone(LOCAL_TZ).strftime("%b %d, %H:%M TRT")
         except Exception:
             tip_str = raw_date
-        status = event.get("status", {}).get("type", {}).get("shortDetail", "Scheduled")
+        status_type = event.get("status", {}).get("type", {}) or {}
+        state = (status_type.get("state") or "").lower()
+        short_detail = status_type.get("shortDetail", "Scheduled")
+        if state == "pre" and re.search(r"\b(?:am|pm|est|edt)\b", short_detail, re.IGNORECASE):
+            status = "Scheduled"
+        else:
+            status = short_detail or "Scheduled"
         games.append(
             {
                 "away_abbr": away["team"].get("abbreviation", ""),
@@ -559,12 +1045,17 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
         game_res = meta.get("gameResult", "")
         score = meta.get("score", "")
         try:
-            dt = pd.to_datetime(raw_date)
-            date_str = dt.strftime("%b %d")
+            dt = pd.to_datetime(raw_date, utc=True)
+            dt_et = dt.tz_convert(ET_TZ)
+            date_str = dt_et.strftime("%b %d")
+            date_et_str = dt_et.strftime("%Y-%m-%d")
         except Exception:
             dt = pd.NaT
             date_str = raw_date[:10]
+            date_et_str = raw_date[:10]
+        row["EVENT_ID"] = eid
         row["GAME_DATE_DT"] = dt
+        row["GAME_DATE_ET"] = date_et_str
         row["Date"] = date_str
         row["Matchup"] = f"{at_vs} {opp_abbr}"
         row["HomeAway"] = "Away" if at_vs == "@" else "Home"
@@ -594,8 +1085,58 @@ def fetch_player_gamelog_espn(athlete_id: str) -> pd.DataFrame:
     return df.sort_values("GAME_DATE_DT", ascending=False).reset_index(drop=True)
 
 
+def auto_grade_pending_picks() -> tuple[int, str]:
+    df = _normalize_track_df(st.session_state.track_record_df)
+    pending_idx = df.index[df["status"] == "PENDING"].tolist()
+    if not pending_idx:
+        return 0, "No pending picks to grade."
+    graded_now = 0
+    now_trt = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    for idx in pending_idx:
+        pid = str(df.at[idx, "player_id"])
+        s_date = str(df.at[idx, "slate_date"])
+        stat_k = str(df.at[idx, "stat"])
+        side_k = str(df.at[idx, "side"])
+        line_v = float(df.at[idx, "line"]) if pd.notna(df.at[idx, "line"]) else 0.0
+        odds_v = float(df.at[idx, "odds"]) if pd.notna(df.at[idx, "odds"]) else 1.85
+        if not pid:
+            continue
+        df_g = fetch_player_gamelog_espn(pid)
+        if df_g.empty or stat_k not in df_g.columns or "GAME_DATE_ET" not in df_g.columns:
+            continue
+        match = df_g[df_g["GAME_DATE_ET"] == s_date]
+        if match.empty:
+            continue
+        g_row = match.iloc[0]
+        if float(g_row["MIN"]) <= 0:
+            df.at[idx, "status"] = "DNP"
+            df.at[idx, "actual"] = 0.0
+            df.at[idx, "units"] = 0.0
+            df.at[idx, "graded_at_trt"] = now_trt
+            graded_now += 1
+            continue
+        actual_v = float(g_row[stat_k])
+        if actual_v == line_v:
+            res, u = "PUSH", 0.0
+        elif (side_k == "Over" and actual_v > line_v) or (side_k == "Under" and actual_v < line_v):
+            res, u = "WIN", round(odds_v - 1.0, 3)
+        else:
+            res, u = "LOSS", -1.0
+        df.at[idx, "status"] = res
+        df.at[idx, "actual"] = actual_v
+        df.at[idx, "units"] = u
+        df.at[idx, "graded_at_trt"] = now_trt
+        graded_now += 1
+
+    if graded_now > 0:
+        st.session_state.track_record_df = df
+        _, msg = save_track_record(df)
+        return graded_now, f"Graded {graded_now} pick(s). {msg}"
+    return 0, "No newly finished box scores matched pending picks yet."
+
+
 # -----------------------------------------------------------------------------
-# Live Data Fetchers — The Odds API v4 (Cached + Optional Alt Lines)
+# Live Data Fetchers — The Odds API v4
 # -----------------------------------------------------------------------------
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_odds_events(api_key: str) -> list[dict]:
@@ -741,7 +1282,10 @@ def kelly_fraction(win_prob: float, dec_odds: float, fraction: float = 0.25) -> 
 teams = fetch_espn_teams()
 team_by_abbr = {t["abbr"]: t for t in teams}
 injuries_map = fetch_espn_injuries()
-scoreboard = fetch_espn_scoreboard()
+today_et_date = datetime.now(ET_TZ).date()
+slate_date_str = st.session_state.slate_date.strftime("%Y%m%d")
+slate_date_iso = st.session_state.slate_date.strftime("%Y-%m-%d")
+scoreboard = fetch_espn_scoreboard(slate_date_str)
 news_feed = fetch_espn_news()
 
 playing_today = {}
@@ -753,11 +1297,11 @@ for g in scoreboard:
     home_status_today[g["home_abbr"]] = True
 
 # -----------------------------------------------------------------------------
-# Sidebar: Global Currency + Bankroll + Parlay Builder + API Controls
+# Sidebar: Currency + Bankroll + Parlay Builder + PNG Slip Card
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown(f"## 🔥 EdgeLog NBA `{APP_VERSION}`")
-    st.caption("Game-by-Game xStat & Parlay Terminal")
+    st.caption("Personal xStat, Track Record & Slip Terminal")
 
     currency_label = st.selectbox("Currency", list(CURRENCIES.keys()), index=0)
     curr_sym = CURRENCIES[currency_label]
@@ -799,7 +1343,7 @@ with st.sidebar:
     st.markdown(f"### 🎰 Parlay / Slip Builder ({len(st.session_state.watchlist)})")
 
     if not st.session_state.watchlist:
-        st.caption("Add picks from any player page or **🔥 Recommended Bets** to calculate parlay odds, modeled hit %, EV & Quarter-Kelly stake.")
+        st.caption("Add picks from any player page or **🔥 Recommended Bets** to generate a neon PNG slip card, check EV, and log legs.")
     else:
         c_st, c_bk = st.columns(2)
         with c_st:
@@ -838,6 +1382,35 @@ with st.sidebar:
         if sgp_teams:
             st.warning(f"⚠️ Same-team legs detected ({', '.join(sgp_teams)}) — check your book's SGP/multi rules.")
 
+        # Neon PNG Slip Card Generator
+        if HAS_PIL:
+            hide_stake_png = st.checkbox("Hide stake & payout on PNG card", value=False)
+            png_bytes = generate_slip_png(
+                st.session_state.watchlist,
+                stake=stake,
+                curr_sym=curr_sym,
+                show_stake=not hide_stake_png,
+            )
+            if png_bytes:
+                st.image(png_bytes, use_container_width=True)
+                st.download_button(
+                    "⬇️ Download Slip PNG Card",
+                    data=png_bytes,
+                    file_name=f"edgelog_slip_{datetime.now(LOCAL_TZ).strftime('%Y%m%d_%H%M')}.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+        else:
+            st.caption("Install `pillow` in `requirements.txt` to enable PNG slip cards.")
+
+        if st.button("📌 Log Slip Legs to Track Record", use_container_width=True):
+            slip_items = [{**it, "source": "Slip", "model_prob_pct": it.get("hit_rate", 50.0)} for it in st.session_state.watchlist]
+            n_added, msg = log_picks_to_track_record(slip_items)
+            if n_added > 0:
+                st.success(f"Logged {n_added} leg(s). {msg}")
+            else:
+                st.info(msg)
+
         lines_out = []
         for idx, item in enumerate(st.session_state.watchlist):
             ev_pct = ((item["hit_rate"] / 100.0) * item["odds"] - 1.0) * 100
@@ -858,31 +1431,90 @@ with st.sidebar:
             "\n".join(lines_out)
             + f"\n---\nCombined: {combined_odds:.2f}x | Model Hit: {combined_hit_prob*100:.1f}% | EV: {parlay_ev:+.1f}% | Stake: {curr_sym}{stake:.2f} {curr_code} -> {curr_sym}{payout:,.2f}"
         )
-        st.text_area("Copy-paste slip", value=slip_text, height=130)
+        st.text_area("Copy-paste slip (WhatsApp / Telegram)", value=slip_text, height=120)
         if st.button("Clear Slip", use_container_width=True):
             st.session_state.watchlist = []
             st.rerun()
 
 # =============================================================================
-# VIEW 1: HOME (TODAY'S GAMES FIRST)
+# VIEW 1: HOME (TRACK RECORD BANNER + TODAY'S GAMES FIRST)
 # =============================================================================
 if st.session_state.view == "home":
     st.markdown(f"# 🔥 EdgeLog NBA `{APP_VERSION}`")
-    st.caption("Game-by-game prop research • Empirical Bayes xStat, Normal/Poisson/NB probabilities, live & alt lines & parlay EV")
+    st.caption("Personal prop & EV terminal • Teammate-Out splits, Track Record auto-grader & neon PNG slips")
 
-    tab_slate, tab_rec, tab_teams, tab_inj = st.tabs(
+    # Live Track Record Banner (real logged results only)
+    tr_df = _normalize_track_df(st.session_state.track_record_df)
+    graded_all = tr_df[tr_df["status"].isin(["WIN", "LOSS", "PUSH"])]
+    all_stats = compute_record_stats(tr_df)
+
+    if graded_all.empty:
+        pend_txt = f" • {all_stats['pending']} Pending" if all_stats["pending"] > 0 else ""
+        st.markdown(
+            f'<div class="track-banner">'
+            f'<div><b style="color:#00f59b;">📊 TRACK RECORD</b> &nbsp;<span style="color:#cbd5e1;">No graded picks yet{pend_txt} — log edges from <b>Recommended Bets</b> or your <b>Slip</b> to track real W-L-P & ROI.</span></div>'
+            f'<div style="font-size:0.78rem;color:#94a3b8;">{st.session_state.track_storage_label}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        latest_date = graded_all["slate_date"].max()
+        last_stats = compute_record_stats(graded_all[graded_all["slate_date"] == latest_date])
+        l7_cutoff = (today_et_date - timedelta(days=7)).strftime("%Y-%m-%d")
+        l7_stats = compute_record_stats(graded_all[graded_all["slate_date"] >= l7_cutoff])
+        last_col = "#00f59b" if last_stats["units"] >= 0 else "#ff2e93"
+        l7_col = "#00f59b" if l7_stats["units"] >= 0 else "#ff2e93"
+        all_col = "#00f59b" if all_stats["units"] >= 0 else "#ff2e93"
+        st.markdown(
+            f'<div class="track-banner">'
+            f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">LAST SLATE ({latest_date})</span><br>'
+            f'<b style="color:#fff;font-size:1.0rem;">{last_stats["w"]}-{last_stats["l"]}'
+            f'{f"-{last_stats[\"p\"]}" if last_stats["p"] else ""}</b> '
+            f'<span style="color:{last_col};font-weight:800;">({last_stats["units"]:+.2f}u)</span></div>'
+            f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">L7 DAYS</span><br>'
+            f'<b style="color:#fff;font-size:1.0rem;">{l7_stats["hit_pct"]:.0f}%</b> '
+            f'<span style="color:{l7_col};font-weight:800;">({l7_stats["units"]:+.2f}u)</span></div>'
+            f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">ALL-TIME (1u flat)</span><br>'
+            f'<b style="color:#fff;font-size:1.0rem;">{all_stats["w"]}-{all_stats["l"]}'
+            f'{f"-{all_stats[\"p\"]}" if all_stats["p"] else ""}</b> '
+            f'<span style="color:{all_col};font-weight:800;">({all_stats["units"]:+.2f}u • {all_stats["roi_pct"]:+.1f}% ROI)</span></div>'
+            f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">PENDING</span><br>'
+            f'<b style="color:#fbbf24;font-size:1.0rem;">{all_stats["pending"]}</b></div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    slate_tab_title = (
+        f"📅 Today's Games ({len(scoreboard)})"
+        if st.session_state.slate_date == today_et_date
+        else f"📅 {st.session_state.slate_date.strftime('%b %d')} Games ({len(scoreboard)})"
+    )
+
+    tab_slate, tab_rec, tab_track, tab_teams, tab_inj = st.tabs(
         [
-            f"📅 Today's Games ({len(scoreboard)})",
+            slate_tab_title,
             "🔥 Recommended Bets",
+            f"📈 Track Record ({len(tr_df)})",
             "🏆 All 30 Teams",
             f"🏥 Injury & Min Limit ({len(injuries_map)})",
         ]
     )
 
-    # ---------- TAB 1: TODAY'S GAMES (DEFAULT LANDING) ----------
+    # ---------- TAB 1: GAMES ----------
     with tab_slate:
+        c_dt, c_prev, c_now, c_next, _ = st.columns([2.0, 1.0, 1.0, 1.0, 3.0])
+        with c_dt:
+            st.date_input("NBA Slate Date (US ET)", key="slate_date", label_visibility="collapsed")
+        with c_prev:
+            st.button("← Prev", on_click=shift_slate_date, args=(-1,), use_container_width=True)
+        with c_now:
+            st.button("Today", on_click=reset_slate_today, use_container_width=True)
+        with c_next:
+            st.button("Next →", on_click=shift_slate_date, args=(1,), use_container_width=True)
+        st.caption("Tip-off times shown in **Türkiye time (`TRT`, UTC+3)**. Slates follow the NBA US Eastern game day.")
+
         if not scoreboard:
-            st.info("No games listed on today's ESPN scoreboard.")
+            st.info(f"No games listed on ESPN for {st.session_state.slate_date.strftime('%b %d, %Y')} (NBA schedule date).")
         else:
             for idx, g in enumerate(scoreboard):
                 ev_id = find_event_id_for_team(g["home_name"], odds_events)
@@ -915,10 +1547,10 @@ if st.session_state.view == "home":
                                 st.session_state.odds_remaining = rem
                             st.rerun()
 
-    # ---------- TAB 2: RECOMMENDED BETS (ALL LOADED GAMES, NO 35-PLAYER CAP) ----------
+    # ---------- TAB 2: RECOMMENDED BETS ----------
     with tab_rec:
         st.markdown("### ⚡ Auto-Ranked Top Edges (Empirical Bayes Model)")
-        st.caption("Ranks **every loaded game** using possession-normalized **xStat** shrinkage + distribution-specific `prob_over()` (`normal` / `nbinom` / `poisson`). Zero extra Odds API credits.")
+        st.caption("Ranks **every loaded game** using possession-normalized **xStat** shrinkage + distribution-specific `prob_over()`. Zero extra Odds API credits.")
 
         if not st.session_state.game_props_cache:
             st.info("No game props loaded yet. Open **Today's Games** and click **Fetch Game Props** for any matchup, then come back here.")
@@ -974,6 +1606,8 @@ if st.session_state.view == "home":
                                 l10_pct = (hits / len(l10_sub)) * 100
                                 edges.append(
                                     {
+                                        "slate_date": slate_date_iso,
+                                        "player_id": p_obj["id"],
                                         "player": p_obj["name"],
                                         "team": t_obj["abbr"],
                                         "stat": stat_k,
@@ -994,9 +1628,23 @@ if st.session_state.view == "home":
                 st.session_state.recommended_edges = edges[:50]
 
             if st.session_state.recommended_edges:
+                lc1, lc2, _ = st.columns([1.8, 1.8, 4.4])
+                with lc1:
+                    if st.button("📌 Log Top 5 Bot Picks", use_container_width=True):
+                        n_add, msg = log_picks_to_track_record(
+                            [{**e, "source": "Bot"} for e in st.session_state.recommended_edges[:5]]
+                        )
+                        st.success(f"Logged {n_add} pick(s). {msg}") if n_add else st.info(msg)
+                with lc2:
+                    if st.button("📌 Log Top 10 Bot Picks", use_container_width=True):
+                        n_add, msg = log_picks_to_track_record(
+                            [{**e, "source": "Bot"} for e in st.session_state.recommended_edges[:10]]
+                        )
+                        st.success(f"Logged {n_add} pick(s). {msg}") if n_add else st.info(msg)
+
                 for idx, e in enumerate(st.session_state.recommended_edges):
                     badge_col = "#00f59b" if e["side"] == "Over" else "#ff2e93"
-                    c_info, c_btn = st.columns([4.5, 1.2])
+                    c_info, c_add, c_log = st.columns([4.4, 1.15, 0.95])
                     with c_info:
                         st.markdown(
                             f'<div class="rec-card">'
@@ -1012,11 +1660,13 @@ if st.session_state.view == "home":
                             f'</div></div>',
                             unsafe_allow_html=True,
                         )
-                    with c_btn:
+                    with c_add:
                         st.write("")
-                        if st.button("+ Add to Slip", key=f"rec_add_{idx}", use_container_width=True):
+                        if st.button("+ Slip", key=f"rec_add_{idx}", use_container_width=True):
                             st.session_state.watchlist.append(
                                 {
+                                    "slate_date": e["slate_date"],
+                                    "player_id": e["player_id"],
                                     "player": e["player"],
                                     "team": e["team"],
                                     "stat": e["stat"],
@@ -1029,8 +1679,168 @@ if st.session_state.view == "home":
                                 }
                             )
                             st.rerun()
+                    with c_log:
+                        st.write("")
+                        if st.button("📌 Log", key=f"rec_log_{idx}", use_container_width=True):
+                            n_add, msg = log_picks_to_track_record([{**e, "source": "Bot"}])
+                            st.toast(f"Logged {e['player']}!" if n_add else msg)
 
-    # ---------- TAB 3: ALL 30 TEAMS (SECONDARY) ----------
+    # ---------- TAB 3: TRACK RECORD & AUTO-GRADER ----------
+    with tab_track:
+        st.markdown("### 📈 Personal Track Record & Auto-Grader")
+        st.caption(f"Storage: **{st.session_state.track_storage_label}** • Flat `1u` sizing used for ROI & net units.")
+
+        tb1, tb2, tb3 = st.columns([2.2, 1.6, 1.6])
+        with tb1:
+            if st.button("🔄 Refresh ESPN Logs & Auto-Grade Pending", use_container_width=True):
+                fetch_player_gamelog_espn.clear()
+                with st.spinner("Checking finished ESPN box scores..."):
+                    n_g, msg = auto_grade_pending_picks()
+                st.success(msg) if n_g > 0 else st.info(msg)
+                st.rerun()
+        with tb2:
+            csv_bytes = _normalize_track_df(st.session_state.track_record_df).to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Download CSV Backup",
+                data=csv_bytes,
+                file_name=f"edgelog_track_record_{datetime.now(LOCAL_TZ).strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with tb3:
+            src_filter = st.selectbox("Source Filter", ["All", "Bot", "Slip", "Manual"], label_visibility="collapsed")
+
+        with st.expander("📤 Restore CSV Backup / ➕ Log Manual Pick", expanded=False):
+            up_file = st.file_uploader("Upload backup CSV (merges without duplicates)", type=["csv"])
+            if up_file is not None:
+                if st.button("Merge Uploaded CSV"):
+                    up_df = _read_track_csv_text(up_file.getvalue().decode("utf-8"))
+                    merged = _normalize_track_df(pd.concat([up_df, st.session_state.track_record_df], ignore_index=True))
+                    st.session_state.track_record_df = merged
+                    _, msg = save_track_record(merged)
+                    st.success(f"Merged backup ({len(merged)} total rows). {msg}")
+                    st.rerun()
+
+            st.markdown("---")
+            mm1, mm2, mm3, mm4, mm5 = st.columns([1.8, 1.0, 1.0, 1.0, 1.0])
+            with mm1:
+                m_player = st.text_input("Player Name", placeholder="e.g. Bam Adebayo")
+            with mm2:
+                m_stat = st.selectbox("Stat", ["PTS", "REB", "AST", "3PM", "PRA", "PR", "PA", "RA"], key="man_stat")
+            with mm3:
+                m_side = st.selectbox("Side", ["Over", "Under"], key="man_side")
+            with mm4:
+                m_line = st.number_input("Line", min_value=0.0, value=20.5, step=0.5, key="man_line")
+            with mm5:
+                m_odds = st.number_input("Odds", min_value=1.01, value=1.85, step=0.01, key="man_odds")
+            if st.button("Add Manual Pick (Current Slate Date)"):
+                if m_player.strip():
+                    found_id, found_tm = "", ""
+                    for t in teams:
+                        for p in fetch_team_roster(t["id"]):
+                            if p["name"].lower() == m_player.strip().lower():
+                                found_id, found_tm = p["id"], t["abbr"]
+                                break
+                        if found_id:
+                            break
+                    n_add, msg = log_picks_to_track_record(
+                        [
+                            {
+                                "slate_date": slate_date_iso,
+                                "player_id": found_id,
+                                "player": m_player.strip(),
+                                "team": found_tm,
+                                "stat": m_stat,
+                                "side": m_side,
+                                "line": m_line,
+                                "odds": m_odds,
+                                "xstat": m_line,
+                                "model_prob_pct": (1.0 / m_odds) * 100.0,
+                                "ev_pct": 0.0,
+                                "source": "Manual",
+                            }
+                        ]
+                    )
+                    st.success(f"Logged manual pick. {msg}") if n_add else st.info(msg)
+                    st.rerun()
+
+        view_df = _normalize_track_df(st.session_state.track_record_df)
+        if src_filter != "All":
+            view_df = view_df[view_df["source"] == src_filter]
+
+        if view_df.empty:
+            st.info("No picks logged under this filter yet.")
+        else:
+            st_m = compute_record_stats(view_df)
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Record (W-L-P)", f"{st_m['w']}-{st_m['l']}-{st_m['p']}", f"{st_m['pending']} pending")
+            k2.metric("Actual Hit Rate", f"{st_m['hit_pct']:.1f}%")
+            k3.metric("Avg Model Prob", f"{st_m['avg_prob']:.1f}%", f"{st_m['hit_pct'] - st_m['avg_prob']:+.1f}% cal" if (st_m["w"] + st_m["l"]) else None)
+            k4.metric("Net Units (1u)", f"{st_m['units']:+.2f}u")
+            k5.metric("ROI", f"{st_m['roi_pct']:+.1f}%")
+
+            graded_v = view_df[view_df["status"].isin(["WIN", "LOSS", "PUSH"])]
+            if not graded_v.empty:
+                b_l, b_r = st.columns(2)
+                with b_l:
+                    st.markdown("#### Breakdown by Stat")
+                    stat_rows = []
+                    for sk, grp in graded_v.groupby("stat"):
+                        cs = compute_record_stats(grp)
+                        stat_rows.append(
+                            {"Stat": sk, "W-L-P": f"{cs['w']}-{cs['l']}-{cs['p']}", "Hit %": f"{cs['hit_pct']:.1f}%", "Units": round(cs["units"], 2), "ROI %": f"{cs['roi_pct']:+.1f}%"}
+                        )
+                    st.dataframe(pd.DataFrame(stat_rows), use_container_width=True, hide_index=True)
+                with b_r:
+                    st.markdown("#### Breakdown by Slate Date")
+                    dt_rows = []
+                    for dk, grp in graded_v.groupby("slate_date"):
+                        cs = compute_record_stats(grp)
+                        dt_rows.append(
+                            {"Date": dk, "W-L-P": f"{cs['w']}-{cs['l']}-{cs['p']}", "Hit %": f"{cs['hit_pct']:.1f}%", "Units": round(cs["units"], 2)}
+                        )
+                    dt_df = pd.DataFrame(dt_rows).sort_values("Date", ascending=False)
+                    st.dataframe(dt_df, use_container_width=True, hide_index=True)
+
+            st.markdown("#### Logged Picks")
+            disp_cols = ["slate_date", "source", "player", "team", "side", "line", "stat", "odds", "xstat", "model_prob_pct", "actual", "status", "units"]
+            st.dataframe(
+                view_df.sort_values(["slate_date", "logged_at_trt"], ascending=False)[disp_cols].rename(
+                    columns={
+                        "slate_date": "Date",
+                        "source": "Src",
+                        "player": "Player",
+                        "team": "Tm",
+                        "side": "Side",
+                        "line": "Line",
+                        "stat": "Stat",
+                        "odds": "Odds",
+                        "xstat": "xStat",
+                        "model_prob_pct": "Model%",
+                        "actual": "Actual",
+                        "status": "Status",
+                        "units": "Units",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            with st.expander("🧹 Delete a Logged Pick", expanded=False):
+                pick_choices = {
+                    f"{r['slate_date']} | {r['player']} {r['side']} {r['line']} {r['stat']} ({r['source']} • {r['status']})": r["pick_id"]
+                    for _, r in view_df.iterrows()
+                }
+                del_label = st.selectbox("Select pick to remove", list(pick_choices.keys()))
+                if st.button("Delete Selected Pick"):
+                    pid_del = pick_choices[del_label]
+                    full_df = _normalize_track_df(st.session_state.track_record_df)
+                    full_df = full_df[full_df["pick_id"] != pid_del].reset_index(drop=True)
+                    st.session_state.track_record_df = full_df
+                    save_track_record(full_df)
+                    st.rerun()
+
+    # ---------- TAB 4: ALL 30 TEAMS ----------
     with tab_teams:
         c_search, c_toggle = st.columns([3, 1])
         with c_search:
@@ -1040,7 +1850,7 @@ if st.session_state.view == "home":
                 label_visibility="collapsed",
             )
         with c_toggle:
-            only_today = st.checkbox("Playing today only", value=False)
+            only_today = st.checkbox("Playing on selected date", value=False)
 
         filtered_teams = teams
         if team_query:
@@ -1060,7 +1870,7 @@ if st.session_state.view == "home":
                 cols = st.columns(cols_per_row)
                 for col, team in zip(cols, row_teams):
                     with col:
-                        today_tag = playing_today.get(team["abbr"], "Off today")
+                        today_tag = playing_today.get(team["abbr"], "Off date")
                         st.markdown(
                             f'<div class="team-card">'
                             f'<img src="{team["logo"]}" class="team-logo" />'
@@ -1073,7 +1883,7 @@ if st.session_state.view == "home":
                             go_roster(team)
                             st.rerun()
 
-    # ---------- TAB 4: INJURIES ----------
+    # ---------- TAB 5: INJURIES ----------
     with tab_inj:
         if not injuries_map:
             st.info("Could not load ESPN injury report right now.")
@@ -1218,7 +2028,7 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
         st.image(team["logo"], width=78)
     with t_title:
         st.markdown(f"## {team['name']} Roster")
-        st.caption(playing_today.get(team["abbr"], "Off today") + " • Click any player to open their L10 chart & Bayesian xStat model")
+        st.caption(playing_today.get(team["abbr"], "Off date") + " • Click any player to open their L10 chart & Bayesian xStat model")
 
     with st.spinner(f"Loading {team['name']} roster..."):
         roster = fetch_team_roster(team["id"])
@@ -1265,7 +2075,7 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
                         st.rerun()
 
 # =============================================================================
-# VIEW 4: PLAYER ANALYZER
+# VIEW 4: PLAYER ANALYZER (+ TEAMMATE-OUT USAGE CALLOUT & W/O SPLIT FILTER)
 # =============================================================================
 elif st.session_state.view == "player" and st.session_state.selected_player:
     team = st.session_state.selected_team
@@ -1281,7 +2091,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
             go_roster(team)
             st.rerun()
     with b2:
-        if st.button("🏠 Today's Games"):
+        if st.button("🏠 Games"):
             go_home()
             st.rerun()
 
@@ -1326,7 +2136,131 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
         with c4:
             skip_low_min = st.checkbox("Hide MIN < 20", value=False)
 
+        # ---- Automatic "Teammate Out" Usage Callout ----
+        out_mates_data = []
+        if team:
+            t_roster = fetch_team_roster(team["id"])
+            out_candidates = [
+                tm for tm in t_roster
+                if tm["id"] != player["id"]
+                and tm["name"].lower() in injuries_map
+                and "out" in injuries_map[tm["name"].lower()]["status"].lower()
+            ]
+            for tm in out_candidates[:6]:
+                tm_df = fetch_player_gamelog_espn(tm["id"])
+                if tm_df.empty:
+                    continue
+                tm_mpg = float(tm_df["MIN"].mean())
+                tm_ppg = float(tm_df["PTS"].mean())
+                tm_apg = float(tm_df["AST"].mean())
+                tm_rpg = float(tm_df["REB"].mean())
+                played_eids = set(tm_df.loc[tm_df["MIN"] > 0, "EVENT_ID"].astype(str))
+                out_mates_data.append(
+                    {
+                        "id": tm["id"],
+                        "name": tm["name"],
+                        "pos": tm["pos"],
+                        "injury_type": injuries_map[tm["name"].lower()]["type"],
+                        "mpg": tm_mpg,
+                        "ppg": tm_ppg,
+                        "apg": tm_apg,
+                        "rpg": tm_rpg,
+                        "played_eids": played_eids,
+                    }
+                )
+            out_mates_data.sort(key=lambda x: x["mpg"], reverse=True)
+
+        selected_wo_names = []
+        exp_min_key = f"exp_min_{player['id']}"
+        role_key = f"role_mult_{player['id']}_{stat_label}"
+
+        if out_mates_data:
+            mate_map = {m["name"]: m for m in out_mates_data}
+            key_mates = [m for m in out_mates_data if m["mpg"] >= 18.0]
+            show_mates = key_mates if key_mates else out_mates_data[:3]
+            lines_html = []
+            for m in show_mates[:4]:
+                wo_mask = ~raw_df["EVENT_ID"].astype(str).isin(m["played_eids"])
+                df_wo = raw_df[wo_mask]
+                df_wi = raw_df[~wo_mask]
+                badge = "🔥 KEY OUT" if m["mpg"] >= 18.0 else "OUT"
+                if len(df_wo) >= 1 and len(df_wi) >= 1:
+                    wo_avg = float(df_wo[stat_label].mean())
+                    wi_avg = float(df_wi[stat_label].mean())
+                    diff_a = wo_avg - wi_avg
+                    col_d = "#00f59b" if diff_a > 0 else ("#ff2e93" if diff_a < 0 else "#cbd5e1")
+                    split_txt = (
+                        f"<b>{stat_label} w/o:</b> {wo_avg:.1f} (n={len(df_wo)}) vs w/: {wi_avg:.1f} (n={len(df_wi)}) "
+                        f"<b style='color:{col_d};'>({diff_a:+.1f})</b> | "
+                        f"MIN: {df_wo['MIN'].mean():.1f} vs {df_wi['MIN'].mean():.1f}"
+                    )
+                elif len(df_wo) >= 1:
+                    split_txt = f"<b>{stat_label} w/o:</b> {df_wo[stat_label].mean():.1f} (n={len(df_wo)}) • no games played together yet"
+                else:
+                    split_txt = f"0 games played without {m['name']} so far this season"
+                lines_html.append(
+                    f"<div style='margin-top:6px;font-size:0.84rem;color:#e2e8f0;'>"
+                    f"<span class='pill-out'>{badge}</span> &nbsp;<b>{m['name']}</b> ({m['pos']} • {m['injury_type']} • {m['mpg']:.1f} MPG, {m['ppg']:.1f}/{m['rpg']:.1f}/{m['apg']:.1f})<br>"
+                    f"<span style='color:#94a3b8;margin-left:6px;'>{split_txt}</span></div>"
+                )
+            st.markdown(
+                f'<div class="mate-box">'
+                f'<div style="font-size:0.82rem;font-weight:800;color:#fbbf24;">⚠️ TEAMMATE-OUT USAGE CALLOUT ({team["abbr"]})</div>'
+                + "".join(lines_html)
+                + '</div>',
+                unsafe_allow_html=True,
+            )
+
+            wc1, wc2 = st.columns([3.2, 1.8])
+            with wc1:
+                selected_wo_names = st.multiselect(
+                    "Filter split: Games w/o selected OUT teammate(s)",
+                    options=[m["name"] for m in out_mates_data],
+                    key=f"wo_sel_{player['id']}",
+                    placeholder="Pick teammate(s) to view Games w/o split...",
+                )
+            # Compute empirical rate multiplier for the active w/o selection (or top key OUT teammate)
+            target_names = selected_wo_names if selected_wo_names else ([show_mates[0]["name"]] if show_mates else [])
+            if target_names:
+                union_played = set()
+                for nm in target_names:
+                    union_played |= mate_map[nm]["played_eids"]
+                comp_base = raw_df[raw_df["MIN"] >= 20] if (skip_low_min and len(raw_df[raw_df["MIN"] >= 20]) >= 4) else raw_df
+                c_wo = comp_base[~comp_base["EVENT_ID"].astype(str).isin(union_played)]
+                c_wi = comp_base[comp_base["EVENT_ID"].astype(str).isin(union_played)]
+                can_apply = (
+                    len(c_wo) >= 2
+                    and len(c_wi) >= 2
+                    and float(c_wo["MIN"].sum()) >= 30.0
+                    and float(c_wi["MIN"].sum()) >= 30.0
+                    and float(c_wi[stat_label].sum()) > 0
+                )
+                with wc2:
+                    st.write("")
+                    if can_apply:
+                        rate_wo = float(c_wo[stat_label].sum()) / float(c_wo["MIN"].sum())
+                        rate_wi = float(c_wi[stat_label].sum()) / float(c_wi["MIN"].sum())
+                        sugg_mult = min(1.35, max(0.80, rate_wo / rate_wi))
+                        sugg_min = float(c_wo["MIN"].mean())
+                        lbl_short = " & ".join(n.split()[-1] for n in target_names[:2])
+                        st.button(
+                            f"⚡ Apply w/o {lbl_short} ({sugg_min:.1f}m • {sugg_mult:.2f}x)",
+                            key=f"apply_wo_{player['id']}_{stat_label}",
+                            on_click=apply_wo_adjustments,
+                            args=(exp_min_key, role_key, sugg_min, sugg_mult),
+                            use_container_width=True,
+                        )
+                    else:
+                        st.caption("Need ≥2 games w/ & w/o (30+ min) for auto rate mult.")
+
+        # Apply filters
         df = raw_df.copy()
+        if selected_wo_names and out_mates_data:
+            mate_map = {m["name"]: m for m in out_mates_data}
+            excl_ids = set()
+            for nm in selected_wo_names:
+                excl_ids |= mate_map[nm]["played_eids"]
+            df = df[~df["EVENT_ID"].astype(str).isin(excl_ids)]
         if split_filter in ("Home", "Away"):
             df = df[df["HomeAway"] == split_filter]
         elif split_filter == "Wins":
@@ -1340,7 +2274,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
         df_w = df.head(n_games).copy()
 
         if df_w.empty:
-            st.warning("No games match the current split/minute filters.")
+            st.warning("No games match the current split/minute/teammate filters.")
         else:
             ev_id = find_event_id_for_team(team["name"], odds_events) if team else None
             live_prop = None
@@ -1370,13 +2304,21 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     default_over_odds = selected_alt["odds"]
                     line_source_label = f"Alt ({selected_alt['book']})"
 
-            default_exp_min = float(min(48.0, max(10.0, round(df_w["MIN"].mean() * 2) / 2)))
+            # Sync default exp_min when filter context changes while letting callbacks override freely
+            filter_sig = (player["id"], window_label, split_filter, skip_low_min, tuple(sorted(selected_wo_names)))
+            default_exp_min = float(min(44.0, max(8.0, round(df_w["MIN"].mean() * 2) / 2)))
+            if st.session_state.get(f"min_sig_{player['id']}") != filter_sig:
+                st.session_state[exp_min_key] = default_exp_min
+                st.session_state[f"min_sig_{player['id']}"] = filter_sig
+            if role_key not in st.session_state:
+                st.session_state[role_key] = 1.00
+
             exp_min = st.slider(
                 "Expected Minutes (drag down if on a minutes restriction)",
                 min_value=8.0,
                 max_value=44.0,
-                value=default_exp_min,
                 step=0.5,
+                key=exp_min_key,
             )
 
             default_is_home = home_status_today.get(team["abbr"], True) if team else True
@@ -1392,7 +2334,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     opp_allowed_ratio = st.number_input("Opp Allowed Ratio", min_value=0.70, max_value=1.35, value=1.00, step=0.01)
                     alpha_opp = st.number_input("Matchup Dampening (α)", min_value=0.0, max_value=1.0, value=0.55, step=0.05)
                 with mc3:
-                    role_mult = st.number_input("Role Multiplier", min_value=0.50, max_value=1.50, value=1.00, step=0.02)
+                    role_mult = st.number_input("Role Multiplier", min_value=0.50, max_value=1.50, step=0.02, key=role_key)
                     k_shrink = st.number_input("Bayes Shrinkage (k)", min_value=1.0, max_value=40.0, value=10.0, step=1.0)
                 with mc4:
                     dist_choice = st.selectbox("Distribution", ["normal", "nbinom", "poisson"], index=["normal", "nbinom", "poisson"].index(default_dist))
@@ -1463,6 +2405,8 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
             if add_clicked:
                 st.session_state.watchlist.append(
                     {
+                        "slate_date": slate_date_iso,
+                        "player_id": player["id"],
                         "player": player["name"],
                         "team": team["abbr"] if team else "",
                         "stat": stat_label,
@@ -1511,12 +2455,14 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
             )
             fig.add_hline(y=line_val, line_dash="dash", line_color="#fbbf24", line_width=2.5, annotation_text=f"Line: {line_val}", annotation_position="top right")
             fig.add_hline(y=xstat_val, line_dash="dot", line_color="#38bdf8", line_width=2.5, annotation_text=f"xStat: {xstat_val:.1f}", annotation_position="top left")
+            wo_title_tag = f" (w/o {', '.join(selected_wo_names)})" if selected_wo_names else ""
             fig.update_layout(
+                title=f"{player['name']} — {stat_label}{wo_title_tag}",
                 paper_bgcolor="#06070a",
                 plot_bgcolor="#0d111d",
                 font=dict(color="#f8fafc"),
                 height=390,
-                margin=dict(l=20, r=20, t=40, b=40),
+                margin=dict(l=20, r=20, t=44, b=40),
                 yaxis_title=stat_label,
             )
             st.plotly_chart(fig, use_container_width=True)
@@ -1543,7 +2489,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 o3.metric("Model / Live PPM", f"{pregame_ppm:.2f} / {live_ppm:.2f}")
                 o4.metric("Blended Proj Final", f"{proj_final:.1f}", f"{proj_final - live_line:+.1f} vs live line")
 
-            st.markdown(f"#### Last {total} Games Log")
+            st.markdown(f"#### Last {total} Games Log{wo_title_tag}")
             show_cols = ["Date", "Matchup", "WL", "Score", "MIN", stat_label, "Line", "Diff", "Result", "FGA", "3PA", "FTA", "TO"]
             avail = [c for c in show_cols if c in df_w.columns]
             st.dataframe(df_w[avail], use_container_width=True, hide_index=True)
