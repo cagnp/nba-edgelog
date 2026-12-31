@@ -1465,18 +1465,26 @@ if st.session_state.view == "home":
         last_col = "#00f59b" if last_stats["units"] >= 0 else "#ff2e93"
         l7_col = "#00f59b" if l7_stats["units"] >= 0 else "#ff2e93"
         all_col = "#00f59b" if all_stats["units"] >= 0 else "#ff2e93"
+        last_rec = (
+            f'{last_stats["w"]}-{last_stats["l"]}-{last_stats["p"]}'
+            if last_stats["p"]
+            else f'{last_stats["w"]}-{last_stats["l"]}'
+        )
+        all_rec = (
+            f'{all_stats["w"]}-{all_stats["l"]}-{all_stats["p"]}'
+            if all_stats["p"]
+            else f'{all_stats["w"]}-{all_stats["l"]}'
+        )
         st.markdown(
             f'<div class="track-banner">'
             f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">LAST SLATE ({latest_date})</span><br>'
-            f'<b style="color:#fff;font-size:1.0rem;">{last_stats["w"]}-{last_stats["l"]}'
-            f'{f"-{last_stats[\"p\"]}" if last_stats["p"] else ""}</b> '
+            f'<b style="color:#fff;font-size:1.0rem;">{last_rec}</b> '
             f'<span style="color:{last_col};font-weight:800;">({last_stats["units"]:+.2f}u)</span></div>'
             f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">L7 DAYS</span><br>'
             f'<b style="color:#fff;font-size:1.0rem;">{l7_stats["hit_pct"]:.0f}%</b> '
             f'<span style="color:{l7_col};font-weight:800;">({l7_stats["units"]:+.2f}u)</span></div>'
             f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">ALL-TIME (1u flat)</span><br>'
-            f'<b style="color:#fff;font-size:1.0rem;">{all_stats["w"]}-{all_stats["l"]}'
-            f'{f"-{all_stats[\"p\"]}" if all_stats["p"] else ""}</b> '
+            f'<b style="color:#fff;font-size:1.0rem;">{all_rec}</b> '
             f'<span style="color:{all_col};font-weight:800;">({all_stats["units"]:+.2f}u • {all_stats["roi_pct"]:+.1f}% ROI)</span></div>'
             f'<div><span style="color:#94a3b8;font-size:0.76rem;font-weight:700;">PENDING</span><br>'
             f'<b style="color:#fbbf24;font-size:1.0rem;">{all_stats["pending"]}</b></div>'
