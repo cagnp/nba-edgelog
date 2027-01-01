@@ -213,6 +213,14 @@ APP_VERSION = "v0.8"
 DEFAULT_LEAGUE_PACE = 99.5
 TRACK_LOG_FILE = "track_record.csv"
 
+# v0.8 Calibration & Guard Defaults
+DEFAULT_BLEND_ALPHA = 0.30       # Weight on raw model vs de-vigged market prob
+DEFAULT_MAX_REL_GAP = 0.30       # Flag |xStat - Line| / Line > 30%
+DEFAULT_MAX_EV_PCT = 25.0        # Flag EV > 25% as missing-info alert
+DEFAULT_MAX_MAIN_ODDS = 2.40     # Reject extreme main-market prices (>2.40)
+DEFAULT_MAX_PER_PLAYER = 1       # Correlation cap per slate
+DEFAULT_MAX_PER_TEAM = 2         # Correlation cap per slate
+
 TRACK_COLUMNS = [
     "pick_id",
     "logged_at_trt",
@@ -232,6 +240,17 @@ TRACK_COLUMNS = [
     "actual",
     "units",
     "graded_at_trt",
+    # v0.8 Audit & Calibration Columns
+    "book",
+    "opp_odds",
+    "market_devig_prob_pct",
+    "raw_model_prob_pct",
+    "alpha_used",
+    "exp_min",
+    "sigma_used",
+    "closing_line",
+    "closing_odds",
+    "team_out_count",
 ]
 
 ESPN_TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
@@ -336,9 +355,13 @@ def _normalize_track_df(df: pd.DataFrame) -> pd.DataFrame:
         if col not in out.columns:
             out[col] = ""
     out = out[TRACK_COLUMNS]
-    for str_col in ["pick_id", "logged_at_trt", "slate_date", "player_id", "player", "team", "stat", "side", "source", "status", "graded_at_trt"]:
+    for str_col in ["pick_id", "logged_at_trt", "slate_date", "player_id", "player", "team", "stat", "side", "source", "status", "graded_at_trt", "book"]:
         out[str_col] = out[str_col].fillna("").astype(str)
-    for num_col in ["line", "odds", "xstat", "model_prob_pct", "ev_pct", "actual", "units"]:
+    for num_col in [
+        "line", "odds", "xstat", "model_prob_pct", "ev_pct", "actual", "units",
+        "opp_odds", "market_devig_prob_pct", "raw_model_prob_pct", "alpha_used",
+        "exp_min", "sigma_used", "closing_line", "closing_odds", "team_out_count",
+    ]:
         out[num_col] = pd.to_numeric(out[num_col], errors="coerce")
     out["status"] = out["status"].replace("", "PENDING")
     out = out.drop_duplicates(subset=["pick_id"], keep="first").reset_index(drop=True)
@@ -441,7 +464,10 @@ def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
         stat_k = str(it.get("stat") or "")
         side_k = str(it.get("side") or "Over")
         line_v = float(it.get("line", 0.0))
-        odds_v = float(it.get("odds", 1.85))
+        raw_odds = it.get("odds")
+        if raw_odds is None or pd.isna(raw_odds) or float(raw_odds) <= 1.01:
+            continue
+        odds_v = float(raw_odds)
         xstat_v = float(it.get("xstat", line_v))
         prob_pct = float(it.get("model_prob_pct", it.get("hit_rate", 50.0)))
         ev_v = float(it.get("ev_pct", ((prob_pct / 100.0) * odds_v - 1.0) * 100))
@@ -450,6 +476,15 @@ def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
         if pick_id in existing_ids:
             continue
         existing_ids.add(pick_id)
+
+        def _opt_round(val, ndigits=2):
+            try:
+                if val is None or pd.isna(val):
+                    return float("nan")
+                return round(float(val), ndigits)
+            except Exception:
+                return float("nan")
+
         new_rows.append(
             {
                 "pick_id": pick_id,
@@ -461,7 +496,7 @@ def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
                 "stat": stat_k,
                 "side": side_k,
                 "line": line_v,
-                "odds": odds_v,
+                "odds": round(odds_v, 3),
                 "xstat": round(xstat_v, 2),
                 "model_prob_pct": round(prob_pct, 1),
                 "ev_pct": round(ev_v, 1),
@@ -470,6 +505,16 @@ def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
                 "actual": float("nan"),
                 "units": 0.0,
                 "graded_at_trt": "",
+                "book": str(it.get("book") or ""),
+                "opp_odds": _opt_round(it.get("opp_odds"), 3),
+                "market_devig_prob_pct": _opt_round(it.get("market_devig_prob_pct"), 1),
+                "raw_model_prob_pct": _opt_round(it.get("raw_model_prob_pct"), 1),
+                "alpha_used": _opt_round(it.get("alpha_used"), 2),
+                "exp_min": _opt_round(it.get("exp_min"), 1),
+                "sigma_used": _opt_round(it.get("sigma_used"), 2),
+                "closing_line": _opt_round(it.get("closing_line"), 2),
+                "closing_odds": _opt_round(it.get("closing_odds"), 3),
+                "team_out_count": _opt_round(it.get("team_out_count"), 0),
             }
         )
     if not new_rows:
@@ -481,20 +526,67 @@ def log_picks_to_track_record(items: list[dict]) -> tuple[int, str]:
 
 
 def compute_record_stats(df: pd.DataFrame) -> dict:
+    empty_res = {
+        "w": 0, "l": 0, "p": 0, "pending": 0, "voids": 0,
+        "hit_pct": 0.0, "units": 0.0, "roi_pct": 0.0, "avg_prob": 0.0,
+        "brier_model": float("nan"), "brier_market": float("nan"),
+        "logloss_model": float("nan"), "logloss_market": float("nan"),
+        "avg_clv_pct": float("nan"), "clv_n": 0,
+    }
     if df is None or df.empty:
-        return {"w": 0, "l": 0, "p": 0, "pending": 0, "hit_pct": 0.0, "units": 0.0, "roi_pct": 0.0, "avg_prob": 0.0}
+        return empty_res
     graded = df[df["status"].isin(["WIN", "LOSS", "PUSH"])]
+    decided_df = df[df["status"].isin(["WIN", "LOSS"])].copy()
     w = int((graded["status"] == "WIN").sum())
     l = int((graded["status"] == "LOSS").sum())
     p = int((graded["status"] == "PUSH").sum())
     pending = int((df["status"] == "PENDING").sum())
+    voids = int((df["status"] == "VOID").sum())
     decided = w + l
     total_risked = w + l + p
     units = float(graded["units"].fillna(0.0).sum()) if not graded.empty else 0.0
     hit_pct = (w / decided * 100.0) if decided > 0 else 0.0
     roi_pct = (units / total_risked * 100.0) if total_risked > 0 else 0.0
     avg_prob = float(graded["model_prob_pct"].dropna().mean()) if (not graded.empty and graded["model_prob_pct"].notna().any()) else 0.0
-    return {"w": w, "l": l, "p": p, "pending": pending, "hit_pct": hit_pct, "units": units, "roi_pct": roi_pct, "avg_prob": avg_prob}
+
+    brier_m = brier_k = ll_m = ll_k = float("nan")
+    if not decided_df.empty:
+        y = (decided_df["status"] == "WIN").astype(float)
+        pm = (pd.to_numeric(decided_df["model_prob_pct"], errors="coerce") / 100.0).clip(1e-6, 1.0 - 1e-6)
+        valid_m = pm.notna()
+        if valid_m.any():
+            brier_m = float(((pm[valid_m] - y[valid_m]) ** 2).mean())
+            ll_m = float((-(y[valid_m] * pm[valid_m].apply(math.log) + (1.0 - y[valid_m]) * (1.0 - pm[valid_m]).apply(math.log))).mean())
+        mkt_col = pd.to_numeric(decided_df["market_devig_prob_pct"], errors="coerce") / 100.0 if "market_devig_prob_pct" in decided_df.columns else pd.Series(float("nan"), index=decided_df.index)
+        odds_num = pd.to_numeric(decided_df["odds"], errors="coerce")
+        imp_fb = 1.0 / odds_num.where(odds_num > 1.0)
+        pk = mkt_col.fillna(imp_fb).clip(1e-6, 1.0 - 1e-6)
+        valid_k = pk.notna()
+        if valid_k.any():
+            brier_k = float(((pk[valid_k] - y[valid_k]) ** 2).mean())
+            ll_k = float((-(y[valid_k] * pk[valid_k].apply(math.log) + (1.0 - y[valid_k]) * (1.0 - pk[valid_k]).apply(math.log))).mean())
+
+    avg_clv = float("nan")
+    clv_n = 0
+    if "closing_odds" in df.columns and "closing_line" in df.columns:
+        non_void = df[df["status"] != "VOID"].copy()
+        co = pd.to_numeric(non_void["closing_odds"], errors="coerce")
+        cl = pd.to_numeric(non_void["closing_line"], errors="coerce")
+        ln = pd.to_numeric(non_void["line"], errors="coerce")
+        od = pd.to_numeric(non_void["odds"], errors="coerce")
+        mask = co.notna() & (co > 1.0) & od.notna() & (od > 1.0) & (cl.isna() | ((cl - ln).abs() < 1e-6))
+        if mask.any():
+            clv_series = (od[mask] / co[mask] - 1.0) * 100.0
+            avg_clv = float(clv_series.mean())
+            clv_n = int(mask.sum())
+
+    return {
+        "w": w, "l": l, "p": p, "pending": pending, "voids": voids,
+        "hit_pct": hit_pct, "units": units, "roi_pct": roi_pct, "avg_prob": avg_prob,
+        "brier_model": brier_m, "brier_market": brier_k,
+        "logloss_model": ll_m, "logloss_market": ll_k,
+        "avg_clv_pct": avg_clv, "clv_n": clv_n,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -738,19 +830,91 @@ def project_xstat(
     return exp_poss * (r_hat_100 / 100.0) * m_opp * role_mult * m_ctx
 
 
+def devig_two_way(over_odds: float, under_odds: float) -> tuple[float, float]:
+    """Proportional (multiplicative) de-vig for a 2-way Over/Under market."""
+    if not over_odds or not under_odds or over_odds <= 1.0 or under_odds <= 1.0:
+        return 0.5, 0.5
+    imp_o = 1.0 / float(over_odds)
+    imp_u = 1.0 / float(under_odds)
+    total = imp_o + imp_u
+    if total <= 0:
+        return 0.5, 0.5
+    return imp_o / total, imp_u / total
+
+
+def blend_prob_with_market(raw_model_prob: float, market_devig_prob: float, alpha: float = DEFAULT_BLEND_ALPHA) -> float:
+    """Shrink raw model probability toward de-vigged market probability."""
+    a = min(max(float(alpha), 0.0), 1.0)
+    p_m = min(max(float(raw_model_prob), 1e-4), 1.0 - 1e-4)
+    p_k = min(max(float(market_devig_prob), 1e-4), 1.0 - 1e-4)
+    return a * p_m + (1.0 - a) * p_k
+
+
 def prob_over(mu: float, line: float, var: float, dist: str = "normal") -> float:
+    mu = max(float(mu), 0.0)
+    line = float(line)
+    if line < 0:
+        return 1.0
+    if mu <= 1e-6:
+        return 0.0
     if dist == "normal":
-        sigma = math.sqrt(max(var, 1e-6))
-        return 1.0 - norm.cdf(line, loc=mu, scale=sigma)
+        sigma = math.sqrt(max(float(var), 1e-6))
+        return float(1.0 - norm.cdf(line, loc=mu, scale=sigma))
     elif dist == "poisson":
-        return 1.0 - poisson.cdf(math.floor(line), mu)
+        return float(1.0 - poisson.cdf(math.floor(line), mu))
     elif dist == "nbinom":
         if var <= mu:
-            return 1.0 - poisson.cdf(math.floor(line), mu)
+            return float(1.0 - poisson.cdf(math.floor(line), mu))
         r = (mu ** 2) / (var - mu)
         p = r / (r + mu)
-        return 1.0 - nbinom.cdf(math.floor(line), r, p)
+        return float(1.0 - nbinom.cdf(math.floor(line), r, p))
     raise ValueError(f"Unsupported distribution: {dist}")
+
+
+def compute_projection_variance(
+    raw_df: pd.DataFrame,
+    stat_col: str,
+    xstat: float,
+    exp_min: float,
+    n_recent: int = 10,
+) -> tuple[float, float]:
+    """
+    Minutes-scaled predictive variance with minutes & small-sample rate uncertainty:
+      Var_total = Var(Y | M_exp) + (r_hat_min * sigma_min)^2 + Var_param
+    Returns (total_var, sigma_min_used).
+    """
+    pos_df = raw_df[raw_df["MIN"] > 0] if (raw_df is not None and not raw_df.empty) else pd.DataFrame()
+    valid_df = pos_df[pos_df["MIN"] >= 5] if not pos_df.empty else pd.DataFrame()
+    exp_m = max(float(exp_min), 1.0)
+    mu_est = max(float(xstat), 0.25)
+
+    rec_mins = pos_df.head(n_recent)["MIN"] if not pos_df.empty else pd.Series(dtype=float)
+    if len(rec_mins) >= 3:
+        raw_s_min = float(rec_mins.std(ddof=1))
+        sigma_min = min(max(raw_s_min, 2.5), 8.0)
+    else:
+        sigma_min = 4.5
+
+    if len(valid_df) >= 5 and float(valid_df["MIN"].sum()) > 0:
+        r_min_emp = float(valid_df[stat_col].sum()) / float(valid_df["MIN"].sum())
+        resids = valid_df[stat_col] - r_min_emp * valid_df["MIN"]
+        avg_m = float(valid_df["MIN"].mean())
+        resid_var = float(resids.var(ddof=1)) * (exp_m / max(avg_m, 1.0))
+        n_eff = len(valid_df)
+    elif len(pos_df) > 1 and float(pos_df["MIN"].mean()) > 0:
+        raw_v = float(pos_df[stat_col].var(ddof=1))
+        resid_var = raw_v * (exp_m / max(float(pos_df["MIN"].mean()), 1.0))
+        n_eff = len(pos_df)
+    else:
+        resid_var = max(mu_est * 1.35, 1.0)
+        n_eff = max(len(pos_df), 1)
+
+    resid_var = max(resid_var, mu_est * 0.60, 0.35)
+    r_hat_min = mu_est / exp_m
+    var_min = (r_hat_min * sigma_min) ** 2
+    var_param = resid_var / max(float(n_eff), 3.0)
+    total_var = max(resid_var + var_min + var_param, 0.50)
+    return float(total_var), float(sigma_min)
 
 
 def estimate_rates_100(raw_df: pd.DataFrame, stat_col: str, pace: float = DEFAULT_LEAGUE_PACE, n_recent: int = 10) -> tuple[float, float, float, int]:
@@ -768,19 +932,68 @@ def estimate_rates_100(raw_df: pd.DataFrame, stat_col: str, pace: float = DEFAUL
     return r_season, r_recent, max(var_val, 0.25), len(rec_df)
 
 
-def is_player_b2b(raw_df: pd.DataFrame) -> bool:
+def is_player_b2b(raw_df: pd.DataFrame, ref_date=None) -> bool:
+    """Checks if the player played the calendar day immediately BEFORE ref_date (US ET)."""
     if raw_df.empty or "GAME_DATE_DT" not in raw_df.columns:
         return False
-    last_dt = raw_df.iloc[0]["GAME_DATE_DT"]
-    if pd.isna(last_dt):
-        return False
     try:
-        today_et = pd.Timestamp.now(tz=ET_TZ).normalize().tz_localize(None)
-        ts_last = pd.Timestamp(last_dt)
-        last_norm = ts_last.tz_convert(ET_TZ).normalize().tz_localize(None) if ts_last.tzinfo else ts_last.normalize()
-        return (today_et - last_norm).days == 1
+        if ref_date is None:
+            target_ts = pd.Timestamp.now(tz=ET_TZ).normalize().tz_localize(None)
+        else:
+            ts_ref = pd.Timestamp(ref_date)
+            target_ts = ts_ref.tz_convert(ET_TZ).normalize().tz_localize(None) if ts_ref.tzinfo else ts_ref.normalize()
+        dates_ser = pd.to_datetime(raw_df["GAME_DATE_DT"], utc=True, errors="coerce").dropna()
+        if dates_ser.empty:
+            return False
+        dates_norm = dates_ser.dt.tz_convert(ET_TZ).dt.normalize().dt.tz_localize(None)
+        prior_dates = dates_norm[dates_norm < target_ts]
+        if prior_dates.empty:
+            return False
+        return (target_ts - prior_dates.max()).days == 1
     except Exception:
         return False
+
+
+def select_uncorrelated_top_n(
+    edges: list[dict],
+    n: int = 5,
+    max_per_player: int = DEFAULT_MAX_PER_PLAYER,
+    max_per_team: int = DEFAULT_MAX_PER_TEAM,
+    existing_df: pd.DataFrame | None = None,
+    slate_date: str | None = None,
+) -> tuple[list[dict], int]:
+    """Selects top N edges while enforcing per-player and per-team correlation caps."""
+    player_counts: dict[str, int] = {}
+    team_counts: dict[str, int] = {}
+    if existing_df is not None and not existing_df.empty and slate_date:
+        pend = existing_df[(existing_df["slate_date"] == slate_date) & (existing_df["status"] == "PENDING")]
+        for _, r in pend.iterrows():
+            pk = str(r.get("player_id") or r.get("player") or "").lower()
+            tk = str(r.get("team") or "").upper()
+            if pk:
+                player_counts[pk] = player_counts.get(pk, 0) + 1
+            if tk:
+                team_counts[tk] = team_counts.get(tk, 0) + 1
+
+    picked: list[dict] = []
+    skipped = 0
+    for e in edges:
+        if len(picked) >= n:
+            break
+        pk = str(e.get("player_id") or e.get("player") or "").lower()
+        tk = str(e.get("team") or "").upper()
+        if pk and player_counts.get(pk, 0) >= max_per_player:
+            skipped += 1
+            continue
+        if tk and team_counts.get(tk, 0) >= max_per_team:
+            skipped += 1
+            continue
+        picked.append(e)
+        if pk:
+            player_counts[pk] = player_counts.get(pk, 0) + 1
+        if tk:
+            team_counts[tk] = team_counts.get(tk, 0) + 1
+    return picked, skipped
 
 
 # -----------------------------------------------------------------------------
@@ -806,6 +1019,10 @@ if "game_alt_props_cache" not in st.session_state:
     st.session_state.game_alt_props_cache = {}
 if "recommended_edges" not in st.session_state:
     st.session_state.recommended_edges = []
+if "flagged_edges" not in st.session_state:
+    st.session_state.flagged_edges = []
+if "scan_summary" not in st.session_state:
+    st.session_state.scan_summary = {}
 if "track_record_df" not in st.session_state:
     df_init, src_label = load_track_record()
     st.session_state.track_record_df = df_init
@@ -1157,15 +1374,26 @@ def fetch_event_props_batch(
     event_id: str,
     markets_tuple: tuple[str, ...],
     region: str = "us",
+    bookmakers: str = "",
 ) -> tuple[dict, dict, str | None]:
+    """
+    Fetches event player props from The Odds API v4.
+    v0.8 fix: strictly keys standard Over/Under pairs by (book_title, float(point))
+    so alternate/milestone lines never cross-overwrite another line's odds.
+    Computes consensus line, two-way de-vigged probabilities, and sanity flags.
+    """
     if not api_key or not event_id or not markets_tuple:
         return {}, {}, None
     params = {
         "apiKey": api_key,
-        "regions": region,
         "markets": ",".join(markets_tuple),
         "oddsFormat": "decimal",
     }
+    bm_clean = ",".join([b.strip() for b in (bookmakers or "").split(",") if b.strip()])
+    if bm_clean:
+        params["bookmakers"] = bm_clean
+    else:
+        params["regions"] = region
     try:
         r = requests.get(ODDS_EVENT_PROPS_URL.format(event_id=event_id), params=params, timeout=15)
         remaining = r.headers.get("x-requests-remaining")
@@ -1177,7 +1405,7 @@ def fetch_event_props_batch(
 
     std_map = {v: k for k, v in STAT_TO_ODDS_MARKET.items()}
     alt_map = {v: k for k, v in ALT_STAT_TO_ODDS_MARKET.items()}
-    parsed_std: dict[str, dict] = {}
+    raw_std: dict[str, dict[str, dict[tuple[str, float], dict]]] = {}
     parsed_alt: dict[str, dict] = {}
 
     for book in data.get("bookmakers", []):
@@ -1192,28 +1420,113 @@ def fetch_event_props_batch(
                 player_name = (out.get("description") or "").strip().lower()
                 if not player_name:
                     continue
-                side = (out.get("name") or "").lower()
+                side = (out.get("name") or "").strip().lower()
                 point = out.get("point")
                 price = out.get("price")
-                if point is None or price is None:
+                if point is None or price is None or side not in ("over", "under"):
+                    continue
+                try:
+                    pt_f = float(point)
+                    pr_f = float(price)
+                except Exception:
+                    continue
+                if pr_f <= 1.01:
                     continue
                 if not is_alt:
-                    p_entry = parsed_std.setdefault(player_name, {})
-                    s_entry = p_entry.setdefault(
-                        stat_key,
-                        {"line": float(point), "over_odds": None, "under_odds": None, "book": book_title},
+                    by_line = raw_std.setdefault(player_name, {}).setdefault(stat_key, {})
+                    l_key = (book_title, round(pt_f, 2))
+                    slot = by_line.setdefault(
+                        l_key,
+                        {"line": pt_f, "over_odds": None, "under_odds": None, "book": book_title},
                     )
-                    if s_entry["book"] == book_title:
-                        if side == "over":
-                            s_entry["over_odds"] = float(price)
-                        elif side == "under":
-                            s_entry["under_odds"] = float(price)
+                    if side == "over":
+                        slot["over_odds"] = pr_f
+                    elif side == "under":
+                        slot["under_odds"] = pr_f
                 else:
                     p_entry = parsed_alt.setdefault(player_name, {})
                     alt_list = p_entry.setdefault(stat_key, [])
                     alt_list.append(
-                        {"side": side.capitalize(), "line": float(point), "odds": float(price), "book": book_title}
+                        {"side": side.capitalize(), "line": pt_f, "odds": pr_f, "book": book_title}
                     )
+
+    parsed_std: dict[str, dict] = {}
+    for p_name, stat_buckets in raw_std.items():
+        for stat_key, line_slots in stat_buckets.items():
+            all_slots = list(line_slots.values())
+            complete = [
+                s for s in all_slots
+                if s["over_odds"] is not None and s["under_odds"] is not None
+            ]
+            if not complete:
+                fb = all_slots[0]
+                parsed_std.setdefault(p_name, {})[stat_key] = {
+                    "line": fb["line"],
+                    "over_odds": fb["over_odds"],
+                    "under_odds": fb["under_odds"],
+                    "book": fb["book"],
+                    "devig_over": None,
+                    "devig_under": None,
+                    "overround": None,
+                    "consensus_line": fb["line"],
+                    "n_books": 0,
+                    "sanity_ok": False,
+                    "sanity_reason": "Missing one side",
+                }
+                continue
+
+            lines_sorted = sorted(s["line"] for s in complete)
+            mid_i = len(lines_sorted) // 2
+            consensus_line = (
+                lines_sorted[mid_i]
+                if len(lines_sorted) % 2 == 1
+                else (lines_sorted[mid_i - 1] + lines_sorted[mid_i]) / 2.0
+            )
+
+            def _slot_rank(s: dict) -> tuple:
+                ov = s["over_odds"]
+                un = s["under_odds"]
+                ovr = (1.0 / ov) + (1.0 / un)
+                in_band = (0.96 <= ovr <= 1.20) and (max(ov, un) <= DEFAULT_MAX_MAIN_ODDS) and (min(ov, un) >= 1.20)
+                return (0 if in_band else 1, abs(s["line"] - consensus_line), abs(ov - un), ovr)
+
+            complete.sort(key=_slot_rank)
+            best = complete[0]
+            ov_b, un_b = best["over_odds"], best["under_odds"]
+            ovr_b = (1.0 / ov_b) + (1.0 / un_b)
+            dv_o, dv_u = devig_two_way(ov_b, un_b)
+
+            same_line = [s for s in complete if abs(s["line"] - best["line"]) < 1e-6]
+            if len(same_line) >= 3:
+                ov_s = sorted(s["over_odds"] for s in same_line)
+                un_s = sorted(s["under_odds"] for s in same_line)
+                m_i = len(same_line) // 2
+                med_ov = ov_s[m_i] if len(same_line) % 2 == 1 else (ov_s[m_i - 1] + ov_s[m_i]) / 2.0
+                med_un = un_s[m_i] if len(same_line) % 2 == 1 else (un_s[m_i - 1] + un_s[m_i]) / 2.0
+            else:
+                med_ov, med_un = ov_b, un_b
+
+            reasons = []
+            if ovr_b < 0.96 or ovr_b > 1.20:
+                reasons.append(f"Overround {ovr_b:.2f}")
+            if max(ov_b, un_b) > DEFAULT_MAX_MAIN_ODDS:
+                reasons.append(f"Main odds > {DEFAULT_MAX_MAIN_ODDS:.2f}")
+            if len(same_line) >= 3 and (abs(ov_b - med_ov) > 0.35 or abs(un_b - med_un) > 0.35):
+                reasons.append("Book price outlier vs peers")
+
+            parsed_std.setdefault(p_name, {})[stat_key] = {
+                "line": best["line"],
+                "over_odds": ov_b,
+                "under_odds": un_b,
+                "book": best["book"],
+                "devig_over": dv_o,
+                "devig_under": dv_u,
+                "overround": ovr_b,
+                "consensus_line": consensus_line,
+                "n_books": len({s["book"] for s in complete}),
+                "sanity_ok": len(reasons) == 0,
+                "sanity_reason": "; ".join(reasons),
+            }
 
     for p_name, stat_dict in parsed_alt.items():
         for s_key, items in stat_dict.items():
@@ -1324,6 +1637,12 @@ with st.sidebar:
             help="Free starter plan: 500 credits/month at the-odds-api.com.",
         )
         odds_region = st.selectbox("Region", ["us", "eu", "uk", "au"], index=0)
+        odds_bookmakers = st.text_input(
+            "Bookmakers Override (optional, ≤10 = 1 region)",
+            value="",
+            placeholder="e.g. draftkings,fanduel,betmgm,pinnacle",
+            help="Comma-separated Odds API bookmaker keys. Overrides Region and saves credits across multiple regions.",
+        )
         selected_markets = st.multiselect(
             "Markets to batch-fetch",
             options=["PTS", "REB", "AST", "3PM", "PRA"],
@@ -1548,7 +1867,7 @@ if st.session_state.view == "home":
                             if include_alt:
                                 mkts += [ALT_STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in ALT_STAT_TO_ODDS_MARKET]
                             with st.spinner("Batch-fetching all players' lines for this game..."):
-                                std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region)
+                                std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region, odds_bookmakers)
                             st.session_state.game_props_cache[ev_id] = std_p
                             st.session_state.game_alt_props_cache[ev_id] = alt_p
                             if rem is not None:
@@ -1557,21 +1876,85 @@ if st.session_state.view == "home":
 
     # ---------- TAB 2: RECOMMENDED BETS ----------
     with tab_rec:
-        st.markdown("### ⚡ Auto-Ranked Top Edges (Empirical Bayes Model)")
-        st.caption("Ranks **every loaded game** using possession-normalized **xStat** shrinkage + distribution-specific `prob_over()`. Zero extra Odds API credits.")
+        st.markdown("### ⚡ Calibrated Edges (v0.8 Guards + De-Vigged Shrinkage)")
+        st.caption("Uses **minutes-scaled variance + minutes uncertainty**, shrinks raw model probability toward the **de-vigged market**, pauses **Unders** when rotation teammates are Out/Doubtful, and enforces **correlation caps** on Top 5 / Top 10.")
+
+        with st.expander("🛡️ Calibration & Guard Controls", expanded=False):
+            gc1, gc2, gc3, gc4 = st.columns(4)
+            with gc1:
+                blend_alpha = st.slider(
+                    "Model Weight (α)",
+                    min_value=0.10, max_value=1.00, value=DEFAULT_BLEND_ALPHA, step=0.05,
+                    help="p_adj = α · p_model + (1 - α) · p_market_devig. Start at 0.25–0.40.",
+                )
+            with gc2:
+                max_rel_gap = st.slider(
+                    "Max |xStat-Line| / Line",
+                    min_value=0.10, max_value=0.80, value=DEFAULT_MAX_REL_GAP, step=0.05,
+                    help="Gaps wider than this are flagged as missing-info alerts instead of ranked.",
+                )
+            with gc3:
+                max_ev_cap = st.slider(
+                    "Max EV% Cap",
+                    min_value=5.0, max_value=80.0, value=DEFAULT_MAX_EV_PCT, step=5.0,
+                    help="On liquid NBA props, >25% EV usually signals stale lines or injury shifts.",
+                )
+            with gc4:
+                max_main_odds = st.number_input(
+                    "Max Main Odds", min_value=1.90, max_value=4.00, value=DEFAULT_MAX_MAIN_ODDS, step=0.05,
+                )
+            gg1, gg2, gg3 = st.columns(3)
+            with gg1:
+                pause_inj_unders = st.checkbox("Pause Unders w/ Out/Doubtful rotation mate", value=True)
+            with gg2:
+                max_per_player = st.number_input("Max / Player (Top N)", min_value=1, max_value=4, value=DEFAULT_MAX_PER_PLAYER, step=1)
+            with gg3:
+                max_per_team = st.number_input("Max / Team (Top N)", min_value=1, max_value=6, value=DEFAULT_MAX_PER_TEAM, step=1)
 
         if not st.session_state.game_props_cache:
             st.info("No game props loaded yet. Open **Today's Games** and click **Fetch Game Props** for any matchup, then come back here.")
         else:
-            if st.button("🚀 Scan ALL Loaded Games for Best Props", use_container_width=True):
-                edges = []
-                with st.spinner("Running Empirical Bayes xStat & distribution probabilities across every loaded player..."):
+            if st.button("🚀 Scan ALL Loaded Games (v0.8 Calibrated)", use_container_width=True):
+                qualified = []
+                flagged = []
+                skip_missing_side = 0
+                skip_neg_ev = 0
+                team_inj_cache: dict[str, dict] = {}
+
+                with st.spinner("Checking team injuries, minutes-scaled variance, de-vigged odds & guard rules..."):
                     roster_lookup = {}
                     for t in teams:
                         ev_id = find_event_id_for_team(t["name"], odds_events)
                         if ev_id and ev_id in st.session_state.game_props_cache:
-                            for p in fetch_team_roster(t["id"]):
+                            r_list = fetch_team_roster(t["id"])
+                            for p in r_list:
                                 roster_lookup[p["name"].lower()] = (p, t, ev_id)
+
+                            out_d_players = []
+                            t_name_low = t["name"].lower()
+                            seen_names = set()
+                            for p_k, inf in injuries_map.items():
+                                st_low = inf["status"].lower()
+                                if "out" not in st_low and "doubtful" not in st_low:
+                                    continue
+                                if inf.get("team", "").lower() == t_name_low or any(rp["name"].lower() == p_k for rp in r_list):
+                                    if p_k not in seen_names:
+                                        seen_names.add(p_k)
+                                        out_d_players.append((p_k, inf["player"]))
+                            rot_out = []
+                            r_id_map = {rp["name"].lower(): rp["id"] for rp in r_list}
+                            for pk, pdisp in out_d_players[:8]:
+                                pid_m = r_id_map.get(pk)
+                                if not pid_m:
+                                    continue
+                                tm_df = fetch_player_gamelog_espn(pid_m)
+                                if not tm_df.empty and float(tm_df.head(15)["MIN"].mean()) >= 18.0:
+                                    rot_out.append(pdisp)
+                            team_inj_cache[t["abbr"]] = {
+                                "all_out_d": [x[1] for x in out_d_players],
+                                "out_d_keys": {x[0] for x in out_d_players},
+                                "rot_out_d": rot_out,
+                            }
 
                     for ev_id, players_dict in st.session_state.game_props_cache.items():
                         for p_low, stat_map in players_dict.items():
@@ -1585,11 +1968,25 @@ if st.session_state.view == "home":
                                 continue
                             exp_m = float(df_g.head(10)["MIN"].mean())
                             is_home_flag = home_status_today.get(t_obj["abbr"], True)
-                            b2b_flag = is_player_b2b(df_g)
+                            b2b_flag = is_player_b2b(df_g, ref_date=st.session_state.slate_date)
+
+                            t_inj = team_inj_cache.get(t_obj["abbr"], {"all_out_d": [], "out_d_keys": set(), "rot_out_d": []})
+                            mate_out_cnt = len(t_inj["out_d_keys"] - {p_low})
+                            rot_mate_out = [nm for nm in t_inj["rot_out_d"] if nm.lower() != p_low]
+
                             for stat_k, prop_info in stat_map.items():
                                 if stat_k not in df_g.columns:
                                     continue
-                                r_szn, r_rec, stat_var, n_rec = estimate_rates_100(df_g, stat_k, DEFAULT_LEAGUE_PACE, 10)
+                                ov_odds = prop_info.get("over_odds")
+                                un_odds = prop_info.get("under_odds")
+                                if not ov_odds or not un_odds or float(ov_odds) <= 1.01 or float(un_odds) <= 1.01:
+                                    skip_missing_side += 1
+                                    continue
+                                ov_odds = float(ov_odds)
+                                un_odds = float(un_odds)
+                                dv_over, dv_under = devig_two_way(ov_odds, un_odds)
+
+                                r_szn, r_rec, _, n_rec = estimate_rates_100(df_g, stat_k, DEFAULT_LEAGUE_PACE, 10)
                                 xval = project_xstat(
                                     exp_min=exp_m,
                                     team_pace=DEFAULT_LEAGUE_PACE,
@@ -1600,57 +1997,133 @@ if st.session_state.view == "home":
                                     is_home=is_home_flag,
                                     is_b2b=b2b_flag,
                                 )
-                                line_v = prop_info["line"]
+                                line_v = float(prop_info["line"])
+                                total_var, sigma_min_u = compute_projection_variance(df_g, stat_k, xval, exp_m, n_recent=10)
                                 dist_name = STAT_DEFAULT_DIST.get(stat_k, "normal")
-                                p_over = prob_over(xval, line_v, stat_var, dist=dist_name)
-                                side = "Over" if p_over >= 0.5 else "Under"
-                                model_prob = p_over if side == "Over" else (1.0 - p_over)
-                                odds_v = prop_info["over_odds"] if side == "Over" else prop_info["under_odds"]
-                                odds_v = float(odds_v) if odds_v else 1.85
-                                ev_pct = (model_prob * odds_v - 1.0) * 100
+                                raw_p_over = prob_over(xval, line_v, total_var, dist=dist_name)
+                                raw_p_under = 1.0 - raw_p_over
+
+                                adj_p_over = blend_prob_with_market(raw_p_over, dv_over, alpha=blend_alpha)
+                                adj_p_under = 1.0 - adj_p_over
+                                ev_over = (adj_p_over * ov_odds - 1.0) * 100.0
+                                ev_under = (adj_p_under * un_odds - 1.0) * 100.0
+
+                                if ev_over >= ev_under:
+                                    side = "Over"
+                                    odds_v, opp_odds_v = ov_odds, un_odds
+                                    raw_p, mkt_p, adj_p, ev_pct = raw_p_over, dv_over, adj_p_over, ev_over
+                                else:
+                                    side = "Under"
+                                    odds_v, opp_odds_v = un_odds, ov_odds
+                                    raw_p, mkt_p, adj_p, ev_pct = raw_p_under, dv_under, adj_p_under, ev_under
+
                                 diff = xval - line_v
+                                rel_gap = abs(diff) / max(line_v, 0.5)
                                 l10_sub = df_g.head(10)
                                 hits = int((l10_sub[stat_k] > line_v).sum()) if side == "Over" else int((l10_sub[stat_k] < line_v).sum())
-                                l10_pct = (hits / len(l10_sub)) * 100
-                                edges.append(
-                                    {
-                                        "slate_date": slate_date_iso,
-                                        "player_id": p_obj["id"],
-                                        "player": p_obj["name"],
-                                        "team": t_obj["abbr"],
-                                        "stat": stat_k,
-                                        "dist": dist_name,
-                                        "side": side,
-                                        "line": line_v,
-                                        "odds": odds_v,
-                                        "xstat": xval,
-                                        "signed_edge": diff,
-                                        "model_prob_pct": model_prob * 100,
-                                        "l10_pct": l10_pct,
-                                        "window": len(l10_sub),
-                                        "ev_pct": ev_pct,
-                                        "book": prop_info["book"],
-                                    }
-                                )
-                edges.sort(key=lambda x: x["ev_pct"], reverse=True)
-                st.session_state.recommended_edges = edges[:50]
+                                l10_pct = (hits / len(l10_sub)) * 100.0
+
+                                reasons = []
+                                if not prop_info.get("sanity_ok", True):
+                                    reasons.append(prop_info.get("sanity_reason") or "Odds sanity fail")
+                                if max(ov_odds, un_odds) > max_main_odds:
+                                    reasons.append(f"Odds {max(ov_odds, un_odds):.2f} > {max_main_odds:.2f}")
+                                if rel_gap > max_rel_gap:
+                                    reasons.append(f"Gap {rel_gap*100:.0f}% > {max_rel_gap*100:.0f}%")
+                                if ev_pct > max_ev_cap:
+                                    reasons.append(f"EV {ev_pct:.1f}% > {max_ev_cap:.0f}%")
+                                if pause_inj_unders and side == "Under" and (len(rot_mate_out) >= 1 or mate_out_cnt >= 3):
+                                    lbl = f"{len(rot_mate_out)} rot / {mate_out_cnt} total Out/D"
+                                    reasons.append(f"Team inj ({lbl}) — Under paused")
+
+                                rec_obj = {
+                                    "slate_date": slate_date_iso,
+                                    "player_id": p_obj["id"],
+                                    "player": p_obj["name"],
+                                    "team": t_obj["abbr"],
+                                    "stat": stat_k,
+                                    "dist": dist_name,
+                                    "side": side,
+                                    "line": line_v,
+                                    "odds": odds_v,
+                                    "opp_odds": opp_odds_v,
+                                    "xstat": xval,
+                                    "signed_edge": diff,
+                                    "rel_gap_pct": rel_gap * 100.0,
+                                    "model_prob_pct": adj_p * 100.0,
+                                    "raw_model_prob_pct": raw_p * 100.0,
+                                    "market_devig_prob_pct": mkt_p * 100.0,
+                                    "alpha_used": blend_alpha,
+                                    "exp_min": exp_m,
+                                    "sigma_used": math.sqrt(total_var),
+                                    "sigma_min": sigma_min_u,
+                                    "team_out_count": mate_out_cnt,
+                                    "l10_pct": l10_pct,
+                                    "window": len(l10_sub),
+                                    "ev_pct": ev_pct,
+                                    "book": prop_info["book"],
+                                    "flag_reasons": " • ".join(reasons),
+                                }
+
+                                if reasons:
+                                    flagged.append(rec_obj)
+                                elif ev_pct > 0:
+                                    qualified.append(rec_obj)
+                                else:
+                                    skip_neg_ev += 1
+
+                qualified.sort(key=lambda x: x["ev_pct"], reverse=True)
+                flagged.sort(key=lambda x: x["ev_pct"], reverse=True)
+                st.session_state.recommended_edges = qualified[:50]
+                st.session_state.flagged_edges = flagged[:50]
+                st.session_state.scan_summary = {
+                    "qualified": len(qualified),
+                    "flagged": len(flagged),
+                    "skip_missing_side": skip_missing_side,
+                    "skip_neg_ev": skip_neg_ev,
+                    "alpha": blend_alpha,
+                }
+
+            sm = st.session_state.scan_summary
+            if sm:
+                st.info(
+                    f"Scan complete (α={sm.get('alpha', DEFAULT_BLEND_ALPHA):.2f}): "
+                    f"**{sm.get('qualified', 0)} qualified +EV** • "
+                    f"**{sm.get('flagged', 0)} guard-flagged** • "
+                    f"{sm.get('skip_missing_side', 0)} skipped (one-sided) • "
+                    f"{sm.get('skip_neg_ev', 0)} ≤0% EV after shrinkage."
+                )
 
             if st.session_state.recommended_edges:
-                lc1, lc2, _ = st.columns([1.8, 1.8, 4.4])
-                with lc1:
-                    if st.button("📌 Log Top 5 Bot Picks", use_container_width=True):
-                        n_add, msg = log_picks_to_track_record(
-                            [{**e, "source": "Bot"} for e in st.session_state.recommended_edges[:5]]
-                        )
-                        st.success(f"Logged {n_add} pick(s). {msg}") if n_add else st.info(msg)
-                with lc2:
-                    if st.button("📌 Log Top 10 Bot Picks", use_container_width=True):
-                        n_add, msg = log_picks_to_track_record(
-                            [{**e, "source": "Bot"} for e in st.session_state.recommended_edges[:10]]
-                        )
-                        st.success(f"Logged {n_add} pick(s). {msg}") if n_add else st.info(msg)
+                tr_cur = _normalize_track_df(st.session_state.track_record_df)
+                top5_pick, top5_skip = select_uncorrelated_top_n(
+                    st.session_state.recommended_edges, 5, max_per_player, max_per_team, tr_cur, slate_date_iso
+                )
+                top10_pick, top10_skip = select_uncorrelated_top_n(
+                    st.session_state.recommended_edges, 10, max_per_player, max_per_team, tr_cur, slate_date_iso
+                )
 
-                for idx, e in enumerate(st.session_state.recommended_edges):
+                lc1, lc2, lc3 = st.columns([2.0, 2.0, 3.0])
+                with lc1:
+                    if st.button(f"📌 Log Top {len(top5_pick)} Uncorrelated", use_container_width=True):
+                        n_add, msg = log_picks_to_track_record([{**e, "source": "Bot"} for e in top5_pick])
+                        st.success(f"Logged {n_add} uncorrelated pick(s) ({top5_skip} capped). {msg}") if n_add else st.info(msg)
+                with lc2:
+                    if st.button(f"📌 Log Top {len(top10_pick)} Uncorrelated", use_container_width=True):
+                        n_add, msg = log_picks_to_track_record([{**e, "source": "Bot"} for e in top10_pick])
+                        st.success(f"Logged {n_add} uncorrelated pick(s) ({top10_skip} capped). {msg}") if n_add else st.info(msg)
+                with lc3:
+                    uncorr_only = st.checkbox(f"View uncorrelated only ({max_per_player}/player, {max_per_team}/team)", value=True)
+
+                disp_edges = (
+                    select_uncorrelated_top_n(
+                        st.session_state.recommended_edges, 50, max_per_player, max_per_team
+                    )[0]
+                    if uncorr_only
+                    else st.session_state.recommended_edges
+                )
+
+                for idx, e in enumerate(disp_edges):
                     badge_col = "#00f59b" if e["side"] == "Over" else "#ff2e93"
                     c_info, c_add, c_log = st.columns([4.4, 1.15, 0.95])
                     with c_info:
@@ -1658,13 +2131,14 @@ if st.session_state.view == "home":
                             f'<div class="rec-card">'
                             f'<div style="display:flex;justify-content:space-between;align-items:center;">'
                             f'<div><b style="font-size:1.0rem;color:#fff;">{e["player"]}</b> <span style="color:#94a3b8;font-size:0.82rem;">({e["team"]})</span>'
-                            f' &nbsp; <b style="color:{badge_col};">{e["side"].upper()} {e["line"]} {e["stat"]}</b> @ <b>{e["odds"]:.2f}</b></div>'
-                            f'<div style="font-size:0.85rem;font-weight:800;color:#fbbf24;">EV: {e["ev_pct"]:+.1f}%</div>'
+                            f' &nbsp; <b style="color:{badge_col};">{e["side"].upper()} {e["line"]} {e["stat"]}</b> @ <b>{e["odds"]:.2f}</b> <span style="color:#64748b;font-size:0.75rem;">(opp {e["opp_odds"]:.2f})</span></div>'
+                            f'<div style="font-size:0.85rem;font-weight:800;color:#fbbf24;">Cal EV: {e["ev_pct"]:+.1f}%</div>'
                             f'</div>'
-                            f'<div style="font-size:0.8rem;color:#94a3b8;margin-top:4px;">'
-                            f'xStat: <b style="color:#38bdf8;">{e["xstat"]:.1f}</b> ({e["signed_edge"]:+.1f}) &nbsp;|&nbsp; '
-                            f'Model ({e["dist"]}): <b style="color:#fff;">{e["model_prob_pct"]:.1f}%</b> &nbsp;|&nbsp; '
-                            f'L{e["window"]}: {e["l10_pct"]:.0f}% &nbsp;|&nbsp; Book: {e["book"]}'
+                            f'<div style="font-size:0.79rem;color:#94a3b8;margin-top:4px;">'
+                            f'xStat: <b style="color:#38bdf8;">{e["xstat"]:.1f}</b> ({e["signed_edge"]:+.1f} / {e["rel_gap_pct"]:.0f}%) &nbsp;|&nbsp; '
+                            f'Cal: <b style="color:#fff;">{e["model_prob_pct"]:.1f}%</b> '
+                            f'<span style="color:#64748b;">(Raw {e["raw_model_prob_pct"]:.1f}% / Mkt {e["market_devig_prob_pct"]:.1f}%)</span> &nbsp;|&nbsp; '
+                            f'σ: {e["sigma_used"]:.1f} &nbsp;|&nbsp; L{e["window"]}: {e["l10_pct"]:.0f}% &nbsp;|&nbsp; {e["book"]}'
                             f'</div></div>',
                             unsafe_allow_html=True,
                         )
@@ -1682,6 +2156,14 @@ if st.session_state.view == "home":
                                     "line": e["line"],
                                     "xstat": e["xstat"],
                                     "odds": e["odds"],
+                                    "opp_odds": e["opp_odds"],
+                                    "market_devig_prob_pct": e["market_devig_prob_pct"],
+                                    "raw_model_prob_pct": e["raw_model_prob_pct"],
+                                    "alpha_used": e["alpha_used"],
+                                    "exp_min": e["exp_min"],
+                                    "sigma_used": e["sigma_used"],
+                                    "book": e["book"],
+                                    "team_out_count": e["team_out_count"],
                                     "window": e["window"],
                                     "hit_rate": e["model_prob_pct"],
                                 }
@@ -1692,6 +2174,29 @@ if st.session_state.view == "home":
                         if st.button("📌 Log", key=f"rec_log_{idx}", use_container_width=True):
                             n_add, msg = log_picks_to_track_record([{**e, "source": "Bot"}])
                             st.toast(f"Logged {e['player']}!" if n_add else msg)
+            elif sm:
+                st.warning("No props cleared all v0.8 calibration & guard checks on this scan. Check the flagged expander below to inspect why.")
+
+            if st.session_state.flagged_edges:
+                with st.expander(f"⚠️ Suppressed / Guard-Flagged Props ({len(st.session_state.flagged_edges)}) — Manual Review Only", expanded=False):
+                    st.caption("Do **not** auto-log these. Usually indicates an injury rotation shift, huge projection gap, or suspicious book price.")
+                    flag_rows = [
+                        {
+                            "Player": f["player"],
+                            "Tm": f["team"],
+                            "Pick": f"{f['side']} {f['line']} {f['stat']}",
+                            "Odds": f["odds"],
+                            "xStat": round(f["xstat"], 2),
+                            "Gap%": f"{f['rel_gap_pct']:.0f}%",
+                            "Cal%": f"{f['model_prob_pct']:.1f}%",
+                            "Raw%": f"{f['raw_model_prob_pct']:.1f}%",
+                            "Mkt%": f"{f['market_devig_prob_pct']:.1f}%",
+                            "EV%": f"{f['ev_pct']:+.1f}%",
+                            "Flag Reason": f["flag_reasons"],
+                        }
+                        for f in st.session_state.flagged_edges
+                    ]
+                    st.dataframe(pd.DataFrame(flag_rows), use_container_width=True, hide_index=True)
 
     # ---------- TAB 3: TRACK RECORD & AUTO-GRADER ----------
     with tab_track:
@@ -1781,11 +2286,22 @@ if st.session_state.view == "home":
         else:
             st_m = compute_record_stats(view_df)
             k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("Record (W-L-P)", f"{st_m['w']}-{st_m['l']}-{st_m['p']}", f"{st_m['pending']} pending")
+            pend_lbl = f"{st_m['pending']} pending • {st_m['voids']} void" if st_m["voids"] else f"{st_m['pending']} pending"
+            k1.metric("Record (W-L-P)", f"{st_m['w']}-{st_m['l']}-{st_m['p']}", pend_lbl)
             k2.metric("Actual Hit Rate", f"{st_m['hit_pct']:.1f}%")
             k3.metric("Avg Model Prob", f"{st_m['avg_prob']:.1f}%", f"{st_m['hit_pct'] - st_m['avg_prob']:+.1f}% cal" if (st_m["w"] + st_m["l"]) else None)
             k4.metric("Net Units (1u)", f"{st_m['units']:+.2f}u")
             k5.metric("ROI", f"{st_m['roi_pct']:+.1f}%")
+
+            c1b, c2b, c3b = st.columns(3)
+            bm_txt = f"{st_m['brier_model']:.4f}" if not math.isnan(st_m["brier_model"]) else "—"
+            bk_txt = f"Mkt: {st_m['brier_market']:.4f}" if not math.isnan(st_m["brier_market"]) else None
+            lm_txt = f"{st_m['logloss_model']:.4f}" if not math.isnan(st_m["logloss_model"]) else "—"
+            lk_txt = f"Mkt: {st_m['logloss_market']:.4f}" if not math.isnan(st_m["logloss_market"]) else None
+            clv_txt = f"{st_m['avg_clv_pct']:+.2f}%" if not math.isnan(st_m["avg_clv_pct"]) else "—"
+            c1b.metric("Brier Score (lower=better)", bm_txt, bk_txt)
+            c2b.metric("Log Loss (lower=better)", lm_txt, lk_txt)
+            c3b.metric("Avg Price CLV% (same line)", clv_txt, f"n={st_m['clv_n']} logged" if st_m["clv_n"] else "No closing odds yet")
 
             graded_v = view_df[view_df["status"].isin(["WIN", "LOSS", "PUSH"])]
             if not graded_v.empty:
@@ -1811,7 +2327,11 @@ if st.session_state.view == "home":
                     st.dataframe(dt_df, use_container_width=True, hide_index=True)
 
             st.markdown("#### Logged Picks")
-            disp_cols = ["slate_date", "source", "player", "team", "side", "line", "stat", "odds", "xstat", "model_prob_pct", "actual", "status", "units"]
+            disp_cols = [
+                "slate_date", "source", "player", "team", "side", "line", "stat",
+                "odds", "opp_odds", "xstat", "model_prob_pct", "raw_model_prob_pct",
+                "market_devig_prob_pct", "closing_line", "closing_odds", "actual", "status", "units",
+            ]
             st.dataframe(
                 view_df.sort_values(["slate_date", "logged_at_trt"], ascending=False)[disp_cols].rename(
                     columns={
@@ -1823,8 +2343,13 @@ if st.session_state.view == "home":
                         "line": "Line",
                         "stat": "Stat",
                         "odds": "Odds",
+                        "opp_odds": "OppOdds",
                         "xstat": "xStat",
-                        "model_prob_pct": "Model%",
+                        "model_prob_pct": "Cal%",
+                        "raw_model_prob_pct": "Raw%",
+                        "market_devig_prob_pct": "Mkt%",
+                        "closing_line": "CLine",
+                        "closing_odds": "COdds",
                         "actual": "Actual",
                         "status": "Status",
                         "units": "Units",
@@ -1834,19 +2359,73 @@ if st.session_state.view == "home":
                 hide_index=True,
             )
 
-            with st.expander("🧹 Delete a Logged Pick", expanded=False):
+            with st.expander("📍 Log Closing Line / Odds (for CLV%)", expanded=False):
+                clv_choices = {
+                    f"{r['slate_date']} | {r['player']} {r['side']} {r['line']} {r['stat']} ({r['status']})": r["pick_id"]
+                    for _, r in view_df[view_df["status"] != "VOID"].iterrows()
+                }
+                if clv_choices:
+                    sel_clv_lbl = st.selectbox("Select pick", list(clv_choices.keys()), key="clv_sel")
+                    cc1, cc2 = st.columns(2)
+                    with cc1:
+                        c_line_in = st.number_input("Closing Line", min_value=0.0, max_value=100.0, value=0.0, step=0.5, key="clv_line")
+                    with cc2:
+                        c_odds_in = st.number_input("Closing Decimal Odds", min_value=1.01, max_value=20.0, value=1.90, step=0.01, key="clv_odds")
+                    if st.button("Save Closing Quote"):
+                        pid_c = clv_choices[sel_clv_lbl]
+                        full_df = _normalize_track_df(st.session_state.track_record_df)
+                        mask_c = full_df["pick_id"] == pid_c
+                        if c_line_in > 0:
+                            full_df.loc[mask_c, "closing_line"] = c_line_in
+                        full_df.loc[mask_c, "closing_odds"] = c_odds_in
+                        st.session_state.track_record_df = full_df
+                        save_track_record(full_df)
+                        st.success("Closing quote saved.")
+                        st.rerun()
+
+            with st.expander("🚫 Void / 🧹 Delete Logged Picks", expanded=False):
+                pend_dates = sorted(view_df.loc[view_df["status"] == "PENDING", "slate_date"].unique().tolist(), reverse=True)
+                if pend_dates:
+                    vd1, vd2 = st.columns([2.2, 1.4])
+                    with vd1:
+                        v_date = st.selectbox("Bulk-void all PENDING picks for date", pend_dates, key="void_date_sel")
+                    with vd2:
+                        st.write("")
+                        if st.button("🚫 Void Pending Slate", use_container_width=True):
+                            full_df = _normalize_track_df(st.session_state.track_record_df)
+                            m_v = (full_df["slate_date"] == v_date) & (full_df["status"] == "PENDING")
+                            full_df.loc[m_v, "status"] = "VOID"
+                            full_df.loc[m_v, "units"] = 0.0
+                            full_df.loc[m_v, "graded_at_trt"] = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+                            st.session_state.track_record_df = full_df
+                            save_track_record(full_df)
+                            st.rerun()
+
                 pick_choices = {
                     f"{r['slate_date']} | {r['player']} {r['side']} {r['line']} {r['stat']} ({r['source']} • {r['status']})": r["pick_id"]
                     for _, r in view_df.iterrows()
                 }
-                del_label = st.selectbox("Select pick to remove", list(pick_choices.keys()))
-                if st.button("Delete Selected Pick"):
-                    pid_del = pick_choices[del_label]
-                    full_df = _normalize_track_df(st.session_state.track_record_df)
-                    full_df = full_df[full_df["pick_id"] != pid_del].reset_index(drop=True)
-                    st.session_state.track_record_df = full_df
-                    save_track_record(full_df)
-                    st.rerun()
+                del_label = st.selectbox("Select single pick", list(pick_choices.keys()))
+                b_v1, b_v2 = st.columns(2)
+                with b_v1:
+                    if st.button("🚫 Mark VOID (Keep Audit Trail)", use_container_width=True):
+                        pid_v = pick_choices[del_label]
+                        full_df = _normalize_track_df(st.session_state.track_record_df)
+                        m_s = full_df["pick_id"] == pid_v
+                        full_df.loc[m_s, "status"] = "VOID"
+                        full_df.loc[m_s, "units"] = 0.0
+                        full_df.loc[m_s, "graded_at_trt"] = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+                        st.session_state.track_record_df = full_df
+                        save_track_record(full_df)
+                        st.rerun()
+                with b_v2:
+                    if st.button("Delete Selected Pick", use_container_width=True):
+                        pid_del = pick_choices[del_label]
+                        full_df = _normalize_track_df(st.session_state.track_record_df)
+                        full_df = full_df[full_df["pick_id"] != pid_del].reset_index(drop=True)
+                        st.session_state.track_record_df = full_df
+                        save_track_record(full_df)
+                        st.rerun()
 
     # ---------- TAB 4: ALL 30 TEAMS ----------
     with tab_teams:
@@ -1952,7 +2531,7 @@ elif st.session_state.view == "game" and st.session_state.selected_game:
                     if include_alt:
                         mkts += [ALT_STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in ALT_STAT_TO_ODDS_MARKET]
                     with st.spinner("Fetching both teams' prop lines in one call..."):
-                        std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region)
+                        std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region, odds_bookmakers)
                     st.session_state.game_props_cache[ev_id] = std_p
                     st.session_state.game_alt_props_cache[ev_id] = alt_p
                     if rem is not None:
@@ -2022,7 +2601,7 @@ elif st.session_state.view == "roster" and st.session_state.selected_team:
                     if include_alt:
                         mkts += [ALT_STAT_TO_ODDS_MARKET[m] for m in selected_markets if m in ALT_STAT_TO_ODDS_MARKET]
                     with st.spinner("Fetching all player props for this game in one call..."):
-                        std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region)
+                        std_p, alt_p, rem = fetch_event_props_batch(odds_key, ev_id, tuple(mkts), odds_region, odds_bookmakers)
                     st.session_state.game_props_cache[ev_id] = std_p
                     st.session_state.game_alt_props_cache[ev_id] = alt_p
                     if rem is not None:
@@ -2293,12 +2872,14 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
 
             if live_prop:
                 default_line = float(live_prop["line"])
-                default_over_odds = float(live_prop["over_odds"]) if live_prop.get("over_odds") else 1.85
+                default_over_odds = float(live_prop["over_odds"]) if live_prop.get("over_odds") else 1.90
                 line_source_label = f"Live ({live_prop['book']})"
+                if not live_prop.get("sanity_ok", True):
+                    st.warning(f"⚠️ Live quote sanity flag: **{live_prop.get('sanity_reason', 'Check book line')}** — verify odds manually before betting.")
             else:
                 default_line = round(float(df_w[stat_label].mean()) * 2) / 2
-                default_over_odds = 1.85
-                line_source_label = "L10/Avg Fallback"
+                default_over_odds = 1.90
+                line_source_label = "Avg Fallback (enter real book odds)"
 
             selected_alt = None
             if alt_lines:
@@ -2330,10 +2911,10 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
             )
 
             default_is_home = home_status_today.get(team["abbr"], True) if team else True
-            default_is_b2b = is_player_b2b(raw_df)
+            default_is_b2b = is_player_b2b(raw_df, ref_date=st.session_state.slate_date)
             default_dist = STAT_DEFAULT_DIST.get(stat_label, "normal")
 
-            with st.expander("⚙️ Advanced xStat Model Controls (Pace, Matchup, Context & Distribution)", expanded=False):
+            with st.expander("⚙️ Advanced xStat Model Controls (Pace, Matchup, Calibration & Distribution)", expanded=False):
                 mc1, mc2, mc3, mc4 = st.columns(4)
                 with mc1:
                     team_pace = st.number_input("Team Pace", min_value=85.0, max_value=115.0, value=DEFAULT_LEAGUE_PACE, step=0.5)
@@ -2348,9 +2929,10 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     dist_choice = st.selectbox("Distribution", ["normal", "nbinom", "poisson"], index=["normal", "nbinom", "poisson"].index(default_dist))
                     is_home = st.checkbox("Home Game (+1.5%)", value=default_is_home)
                     is_b2b = st.checkbox("Back-to-Back (-2.5%)", value=default_is_b2b)
+                p_blend_alpha = st.slider("Probability Weight vs Market (α)", min_value=0.10, max_value=1.00, value=DEFAULT_BLEND_ALPHA, step=0.05, key=f"alpha_{player['id']}")
 
             base_df = raw_df[raw_df["MIN"] >= 20] if skip_low_min and len(raw_df[raw_df["MIN"] >= 20]) >= 3 else raw_df
-            r_season_100, r_recent_100, stat_var, n_recent_cnt = estimate_rates_100(base_df, stat_label, team_pace, n_recent=10)
+            r_season_100, r_recent_100, _, n_recent_cnt = estimate_rates_100(base_df, stat_label, team_pace, n_recent=10)
             xstat_val = project_xstat(
                 exp_min=exp_min,
                 team_pace=team_pace,
@@ -2365,6 +2947,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 is_home=is_home,
                 is_b2b=is_b2b,
             )
+            stat_var, sigma_min_used = compute_projection_variance(base_df, stat_label, xstat_val, exp_min, n_recent=10)
 
             lc1, lc2, lc3, lc4 = st.columns([1.4, 1.1, 1.2, 1.4])
             with lc1:
@@ -2385,16 +2968,29 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                 st.write("")
                 add_clicked = st.button("+ Add to Parlay Slip", use_container_width=True)
 
-            p_over_val = prob_over(xstat_val, line_val, stat_var, dist=dist_choice)
-            model_prob = p_over_val if pick_side == "Over" else (1.0 - p_over_val)
-            ev_pct = (model_prob * pick_odds - 1.0) * 100
+            opp_odds_val = None
+            if not selected_alt and live_prop and abs(line_val - float(live_prop["line"])) < 1e-6:
+                opp_odds_val = live_prop.get("under_odds") if pick_side == "Over" else live_prop.get("over_odds")
+            if opp_odds_val and float(opp_odds_val) > 1.01:
+                mkt_prob, _ = devig_two_way(pick_odds, float(opp_odds_val))
+            else:
+                mkt_prob = (1.0 / pick_odds) / 1.045
+
+            p_over_raw = prob_over(xstat_val, line_val, stat_var, dist=dist_choice)
+            raw_model_prob = p_over_raw if pick_side == "Over" else (1.0 - p_over_raw)
+            model_prob = blend_prob_with_market(raw_model_prob, mkt_prob, alpha=p_blend_alpha)
+            ev_pct = (model_prob * pick_odds - 1.0) * 100.0
             edge_val = xstat_val - line_val
+            rel_gap_p = abs(edge_val) / max(line_val, 0.5)
             edge_label, edge_css = grade_edge(edge_val, stat_label)
+
+            if rel_gap_p > DEFAULT_MAX_REL_GAP or ev_pct > DEFAULT_MAX_EV_PCT:
+                st.warning(f"⚠️ **Guard Alert:** Gap `{rel_gap_p*100:.0f}%` / EV `{ev_pct:+.1f}%` exceeds v0.8 thresholds — double-check minutes, injury news & book line.")
 
             st.markdown(
                 f'<div class="edge-banner {edge_css}">'
                 f'<span>⚡ {edge_label} &nbsp;|&nbsp; xStat: {xstat_val:.1f} vs Line: {line_val:.1f} ({edge_val:+.1f})</span>'
-                f'<span style="font-size:0.85rem;font-weight:700;">Model ({dist_choice}): {model_prob*100:.1f}% | EV: {ev_pct:+.1f}%</span>'
+                f'<span style="font-size:0.85rem;font-weight:700;">Cal ({dist_choice}): {model_prob*100:.1f}% (Raw {raw_model_prob*100:.1f}%) | EV: {ev_pct:+.1f}%</span>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
@@ -2422,18 +3018,26 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                         "line": line_val,
                         "xstat": xstat_val,
                         "odds": pick_odds,
+                        "opp_odds": opp_odds_val,
+                        "market_devig_prob_pct": mkt_prob * 100.0,
+                        "raw_model_prob_pct": raw_model_prob * 100.0,
+                        "alpha_used": p_blend_alpha,
+                        "exp_min": exp_min,
+                        "sigma_used": math.sqrt(stat_var),
+                        "book": (selected_alt["book"] if selected_alt else (live_prop["book"] if live_prop else "Manual")),
+                        "team_out_count": len(out_mates_data),
                         "window": total,
-                        "hit_rate": model_prob * 100,
+                        "hit_rate": model_prob * 100.0,
                     }
                 )
                 st.success(f"Added **{player['name']} {pick_side} {line_val} {stat_label}** to Parlay Slip!")
 
             k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric(f"Model {pick_side} % ({dist_choice})", f"{model_prob*100:.1f}%", f"Imp: {(1/pick_odds)*100:.1f}%")
+            k1.metric(f"Calibrated {pick_side} %", f"{model_prob*100:.1f}%", f"Raw: {raw_model_prob*100:.1f}% | Mkt: {mkt_prob*100:.1f}%")
             k2.metric(f"Expected {stat_label} (xStat)", f"{xstat_val:.1f}", f"{edge_val:+.1f} vs line")
             k3.metric(f"L{total} {pick_side} Hit %", f"{l_hit_rate:.0f}%", f"{overs}O / {unders}U / {pushes}P")
-            k4.metric(f"L{total} Avg MIN", f"{df_w['MIN'].mean():.1f}", f"Set: {exp_min:.1f}")
-            k5.metric("Model EV @ Odds", f"{ev_pct:+.1f}%", f"σ: {math.sqrt(stat_var):.1f}")
+            k4.metric(f"L{total} Avg MIN", f"{df_w['MIN'].mean():.1f}", f"Set: {exp_min:.1f} (±{sigma_min_used:.1f})")
+            k5.metric("Calibrated EV @ Odds", f"{ev_pct:+.1f}%", f"σ_tot: {math.sqrt(stat_var):.1f}")
 
             chart_df = df_w.iloc[::-1].copy()
             chart_df["Label"] = chart_df["Date"] + "<br>" + chart_df["Matchup"]
