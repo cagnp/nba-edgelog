@@ -215,11 +215,11 @@ TRACK_LOG_FILE = "track_record.csv"
 
 # v0.8 Calibration & Guard Defaults
 DEFAULT_BLEND_ALPHA = 0.30       # Weight on raw model vs de-vigged market prob
-DEFAULT_MAX_REL_GAP = 0.30       # Flag |xStat - Line| / Line > 30%
-DEFAULT_MAX_EV_PCT = 25.0        # Flag EV > 25% as missing-info alert
-DEFAULT_MAX_MAIN_ODDS = 2.40     # Reject extreme main-market prices (>2.40)
-DEFAULT_MAX_PER_PLAYER = 1       # Correlation cap per slate
-DEFAULT_MAX_PER_TEAM = 2         # Correlation cap per slate
+DEFAULT_MAX_REL_GAP = 0.50       # Relaxed: flag |xStat - Line| / Line > 50%
+DEFAULT_MAX_EV_PCT = 45.0        # Relaxed: flag EV > 45%
+DEFAULT_MAX_MAIN_ODDS = 3.00     # Relaxed: allow up to 3.00 main odds
+DEFAULT_MAX_PER_PLAYER = 1       # Keep 1 pick per player
+DEFAULT_MAX_PER_TEAM = 99        # Dropped 2/team restriction
 
 TRACK_COLUMNS = [
     "pick_id",
@@ -2008,7 +2008,7 @@ if st.session_state.view == "home":
             with gg2:
                 max_per_player = st.number_input("Max / Player (Top N)", min_value=1, max_value=4, value=DEFAULT_MAX_PER_PLAYER, step=1)
             with gg3:
-                max_per_team = st.number_input("Max / Team (Top N)", min_value=1, max_value=6, value=DEFAULT_MAX_PER_TEAM, step=1)
+                max_per_team = st.number_input("Max / Team (Top N)", min_value=1, max_value=99, value=DEFAULT_MAX_PER_TEAM, step=1)
 
         if not st.session_state.game_props_cache:
             st.info("No game props loaded yet. Open **Today's Games** and click **Fetch Game Props** for any matchup, then come back here.")
@@ -2041,17 +2041,32 @@ if st.session_state.view == "home":
                                         seen_names.add(p_k)
                                         out_d_players.append((p_k, inf["player"]))
                             rot_out = []
+                            recent_out_d = []
                             r_id_map = {rp["name"].lower(): rp["id"] for rp in r_list}
+                            slate_ts = pd.Timestamp(st.session_state.slate_date).normalize()
                             for pk, pdisp in out_d_players[:8]:
                                 pid_m = r_id_map.get(pk)
                                 if not pid_m:
                                     continue
                                 tm_df = fetch_player_gamelog_espn(pid_m)
-                                if not tm_df.empty and float(tm_df.head(15)["MIN"].mean()) >= 18.0:
-                                    rot_out.append(pdisp)
+                                if tm_df.empty:
+                                    continue
+                                pos_tm = tm_df[tm_df["MIN"] > 0]
+                                if pos_tm.empty:
+                                    continue
+                                last_dt = pd.to_datetime(pos_tm["GAME_DATE_ET"].iloc[0], errors="coerce")
+                                if pd.isna(last_dt):
+                                    continue
+                                days_since = (slate_ts - last_dt.normalize()).days
+                                # Ignore long-term absences (14+ days out) already baked into L10 logs
+                                if days_since <= 14:
+                                    recent_out_d.append(pdisp)
+                                    if float(pos_tm.head(15)["MIN"].mean()) >= 22.0:
+                                        rot_out.append(pdisp)
                             team_inj_cache[t["abbr"]] = {
                                 "all_out_d": [x[1] for x in out_d_players],
                                 "out_d_keys": {x[0] for x in out_d_players},
+                                "recent_out_d": recent_out_d,
                                 "rot_out_d": rot_out,
                             }
 
@@ -2060,8 +2075,11 @@ if st.session_state.view == "home":
                             if p_low not in roster_lookup:
                                 continue
                             p_obj, t_obj, _ = roster_lookup[p_low]
-                            if p_low in injuries_map and "out" in injuries_map[p_low]["status"].lower():
+                            inj_entry = injuries_map.get(p_low)
+                            inj_status_low = inj_entry["status"].lower() if inj_entry else ""
+                            if "out" in inj_status_low or "doubtful" in inj_status_low:
                                 continue
+                            is_questionable = "questionable" in inj_status_low or "day-to-day" in inj_status_low
                             df_g = fetch_player_gamelog_espn(p_obj["id"])
                             if df_g.empty or len(df_g) < 3:
                                 continue
@@ -2069,8 +2087,12 @@ if st.session_state.view == "home":
                             is_home_flag = home_status_today.get(t_obj["abbr"], True)
                             b2b_flag = is_player_b2b(df_g, ref_date=st.session_state.slate_date)
 
-                            t_inj = team_inj_cache.get(t_obj["abbr"], {"all_out_d": [], "out_d_keys": set(), "rot_out_d": []})
+                            t_inj = team_inj_cache.get(
+                                t_obj["abbr"],
+                                {"all_out_d": [], "out_d_keys": set(), "recent_out_d": [], "rot_out_d": []},
+                            )
                             mate_out_cnt = len(t_inj["out_d_keys"] - {p_low})
+                            fresh_mate_out = [nm for nm in t_inj["recent_out_d"] if nm.lower() != p_low]
                             rot_mate_out = [nm for nm in t_inj["rot_out_d"] if nm.lower() != p_low]
 
                             for stat_k, prop_info in stat_map.items():
@@ -2131,9 +2153,11 @@ if st.session_state.view == "home":
                                     reasons.append(f"Gap {rel_gap*100:.0f}% > {max_rel_gap*100:.0f}%")
                                 if ev_pct > max_ev_cap:
                                     reasons.append(f"EV {ev_pct:.1f}% > {max_ev_cap:.0f}%")
-                                if pause_inj_unders and side == "Under" and (len(rot_mate_out) >= 1 or mate_out_cnt >= 3):
-                                    lbl = f"{len(rot_mate_out)} rot / {mate_out_cnt} total Out/D"
-                                    reasons.append(f"Team inj ({lbl}) — Under paused")
+                                if is_questionable:
+                                    reasons.append(f"Injury tag: {inj_entry['status']} (check min limit)")
+                                if pause_inj_unders and side == "Under" and (len(rot_mate_out) >= 2 or len(fresh_mate_out) >= 3):
+                                    lbl = f"{len(rot_mate_out)} fresh rot / {len(fresh_mate_out)} fresh Out/D"
+                                    reasons.append(f"Heavy fresh team inj ({lbl}) — Under paused")
 
                                 rec_obj = {
                                     "slate_date": slate_date_iso,
@@ -3060,7 +3084,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
 
             lc1, lc2, lc3, lc4 = st.columns([1.4, 1.1, 1.2, 1.4])
             with lc1:
-                line_val = st.number_input(f"Prop Line — {line_source_label}", min_value=0.0, max_value=100.0, value=float(default_line), step=0.5)
+                line_val = st.number_input(f"Prop Line — {line_source_label}", min_value=0.0, max_value=100.0, value=float(default_line), step=0.5, key=f"line_{player['id']}_{stat_label}")
             with lc2:
                 side_idx = 1 if (selected_alt and selected_alt["side"].lower() == "under") else 0
                 pick_side = st.selectbox("Side", ["Over", "Under"], index=side_idx)
@@ -3071,7 +3095,7 @@ elif st.session_state.view == "player" and st.session_state.selected_player:
                     default_odds = float(live_prop["under_odds"])
                 else:
                     default_odds = default_over_odds
-                pick_odds = st.number_input("Decimal Odds", min_value=1.01, max_value=20.0, value=default_odds, step=0.01)
+                pick_odds = st.number_input("Decimal Odds", min_value=1.01, max_value=20.0, value=default_odds, step=0.01, key=f"odds_{player['id']}_{stat_label}_{pick_side}")
             with lc4:
                 st.write("")
                 st.write("")
